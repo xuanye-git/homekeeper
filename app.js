@@ -2,6 +2,7 @@ import {
   expiryStatus, needsAttention, reminderStart, reminderStage, buildReminders,
   STAGE_LABELS, todayStr, parseDay, formatDay,
 } from './expiry.js';
+import { parseSentence, matchItems, guessByVerb } from './nlp.js';
 
 /* =========================================================
  * 存储：IndexedDB（照片以 Blob 存）
@@ -124,6 +125,8 @@ const state = {
   itemFilter: 'all',
   itemGroup: loadPref('hk-item-group', 'none'), // none | category | location
   groupValue: null, // null = 全部；'' = 未分类/未设置
+  chat: [],      // 一句话登记的对话记录（只在内存里，刷新即清空）
+  chatDraft: '',
   search: '',
   month: todayStr().slice(0, 7), // YYYY-MM
 };
@@ -198,6 +201,7 @@ function renderItems() {
   }
 
   $('#view').innerHTML = `
+    ${chatHtml()}
     <input class="search" id="search" type="search" placeholder="搜索名称、类型、位置或备注" value="${esc(state.search)}">
     ${unread > 0 ? `<button class="banner" data-action="tab" data-tab="reminders">⚠️ 有 ${unread} 条未读到期提醒<span class="arrow">›</span></button>` : ''}
     <div class="segmented three view-switch">
@@ -208,6 +212,7 @@ function renderItems() {
       ${filters.map(([k, l]) => `<button class="chip ${state.itemFilter === k ? 'active' : ''}" data-action="item-filter" data-filter="${k}">${l}</button>`).join('')}
     </div>
     <div id="item-list"></div>`;
+  drawChat();
   renderItemList();
 }
 
@@ -280,6 +285,217 @@ function itemRowHtml(it) {
     </div>
     ${statusBadge(s)}
   </button>`;
+}
+
+/* =========================================================
+ * 一句话登记（对话）：规则解析见 nlp.js，所有改动都要用户点按钮/保存才生效
+ * ========================================================= */
+const CHAT_EXAMPLES = ['买了两瓶牛奶放冰箱，保质期到下周一', '今天喝掉一瓶牛奶', '午饭花了35'];
+let chatSeq = 0;
+const chatActs = new Map(); // "消息id:按钮序号" -> 回调
+
+function chatPush(role, html, actions = []) {
+  const id = ++chatSeq;
+  actions.forEach((a, i) => chatActs.set(`${id}:${i}`, a.run));
+  state.chat.push({ id, role, html, done: false, actions: actions.map(({ label, primary, danger }) => ({ label, primary, danger })) });
+  while (state.chat.length > 12) {
+    const old = state.chat.shift();
+    old.actions.forEach((_, i) => chatActs.delete(`${old.id}:${i}`));
+  }
+  drawChat();
+}
+
+function chatHtml() {
+  return `<section class="chat">
+    <div class="chat-log" id="chat-log"></div>
+    <form class="chat-bar" id="chat-form" autocomplete="off">
+      <input id="chat-input" type="text" enterkeyhint="send" placeholder="说一句话登记（可用键盘 🎤）" value="${esc(state.chatDraft)}">
+      <button type="submit" aria-label="发送">↑</button>
+    </form>
+  </section>`;
+}
+
+function drawChat() {
+  const log = $('#chat-log');
+  if (!log) return;
+  if (!state.chat.length) {
+    log.innerHTML = `<div class="chat-tip"><span>试试这样说：</span>${CHAT_EXAMPLES.map((e) => `<button class="ex" data-action="chat-example">${esc(e)}</button>`).join('')}</div>`;
+    return;
+  }
+  log.innerHTML = state.chat.map((m) => `<div class="msg ${m.role}"><div class="bubble">${m.html}${m.actions.length ? `<div class="msg-acts">${m.actions.map((a, i) =>
+    `<button class="${a.primary ? 'primary' : ''}${a.danger ? ' danger' : ''}" data-action="chat-act" data-key="${m.id}:${i}" ${m.done ? 'disabled' : ''}>${esc(a.label)}</button>`).join('')}</div>` : ''}</div></div>`).join('')
+    + `<button class="chat-clear" data-action="chat-clear">清空对话</button>`;
+  log.scrollTop = log.scrollHeight;
+}
+
+function handleSentence(text) {
+  text = text.trim();
+  if (!text) return;
+  chatPush('me', esc(text));
+  const r = parseSentence(text);
+  // 没听懂时原话留在输入框里，方便改几个字重试
+  state.chatDraft = r.intent === 'unknown' ? text : '';
+  const input = $('#chat-input');
+  if (input) { input.value = state.chatDraft; if (r.intent !== 'unknown') input.blur(); }
+  ({ add: chatAdd, consume: chatConsume, expense: chatMoney, income: chatMoney }[r.intent] || chatUnknown)(r);
+}
+
+const itemLabel = (it) => `${it.name}${it.location ? ` · ${it.location}` : ''}${it.expiry ? ` · ${fmtMD(it.expiry)}到期` : ''}`;
+const cancelAct = () => ({ label: '取消', run: () => {} });
+
+function recogHtml(rows, warns = [], leftover = '') {
+  return `<div class="recog">
+    <div class="recog-title">🗣️ 识别结果</div>
+    <div class="recog-rows">${rows.map(([k, val, cls]) => `<div class="${cls || ''}"><i>${k}</i><span>${esc(val)}</span></div>`).join('')}</div>
+    ${warns.map((w) => `<p class="warn-text">⚠️ ${esc(w)}</p>`).join('')}
+    ${leftover ? `<p class="recog-left">没用上的话：「${esc(leftover)}」，已放进备注</p>` : ''}
+  </div>`;
+}
+
+function chatUnknown(r) {
+  chatPush('bot', `没听懂这句话。可以这样说：<br>· 买了两瓶牛奶，放冰箱，保质期到下周一<br>· 喝掉一瓶牛奶<br>· 午饭花了35<br><span class="muted">原话还在输入框里，改几个字再发就行。</span>`, [
+    { label: '手动填写', run: () => openItemForm(null, { prefill: { note: r.raw }, onSaved: addedMsg }) },
+  ]);
+}
+
+function addedMsg(it) {
+  chatPush('bot', `✅ 已添加「${esc(it.name)}」× ${it.quantity}${it.location ? `，放在${esc(it.location)}` : ''}${it.expiry ? `，${fmtMD(it.expiry)}到期` : '，不设到期日'}`);
+}
+
+/* ---- 新增 ---- */
+function chatAdd(r) {
+  const matches = matchItems(r.name, state.items).slice(0, 3);
+  if (!matches.length) { openAddFromSentence(r); return; }
+  const n = r.qty ?? 1;
+  const differs = !!r.expiry && matches.every((m) => m.expiry !== r.expiry);
+  const merge = matches.map((m, i) => ({
+    label: `加到 ${itemLabel(m)}（${m.quantity} → ${m.quantity + n}）`,
+    primary: !differs && i === 0,
+    run: () => setQty(m.id, (cur) => cur + n),
+  }));
+  const fresh = { label: '新建一条（新批次）', primary: differs, run: () => openAddFromSentence(r, matches[0]) };
+  chatPush('bot', `已经有${matches.length > 1 ? ` ${matches.length} 条` : ''}「${esc(matches[0].name)}」了，`
+    + (differs ? `你说的到期日 ${fmtMD(r.expiry)} 和已有的不一样，建议新建一条：` : '加到原来那条，还是新建一条？'),
+  differs ? [fresh, ...merge, cancelAct()] : [...merge, fresh, cancelAct()]);
+}
+
+function openAddFromSentence(r, base) {
+  base ??= matchItems(r.name, state.items).find((x) => x.name === r.name);
+  const category = base?.category || r.type || '';
+  const location = r.location || base?.location || '';
+  const prefill = { name: r.name, quantity: r.qty ?? 1, category, location, note: r.leftover || '', hasExpiry: r.expiryMentioned };
+  if (r.expiryMentioned) { prefill.expiry = r.expiry || ''; prefill.expiryText = r.expiryText; }
+
+  const rows = [['名称', r.name], ['数量', r.qty == null ? '1（没说，按 1 记）' : `${r.qty}${r.unit}`, r.qty == null ? 'muted' : '']];
+  if (category) rows.push(['类型', `${category}${base?.category ? '（沿用上次）' : '（按名称猜的）'}`]);
+  if (location) rows.push(['位置', `${location}${!r.location ? '（沿用上次）' : ''}`]);
+  if (r.expiry) rows.push(['到期', `${fmtFull(r.expiry)}（${r.expiryText}）`]);
+  else if (r.expiryMentioned) rows.push(['到期', '没听懂', 'warn']);
+  else rows.push(['到期', '没说，不设到期日就不会提醒', 'muted']);
+  const warns = r.expiryMentioned && !r.expiry ? [`没听懂到期日「${r.expiryText}」，请在下面手动选择`] : [];
+
+  openItemForm(null, { prefill, recognized: recogHtml(rows, warns, r.leftover), onSaved: addedMsg });
+  chatPush('bot', `已打开添加表单，核对后点「保存」。`);
+}
+
+/* ---- 减少库存 ---- */
+function chatConsume(r) {
+  if (!r.name) {
+    const cands = guessByVerb(r.verb, state.items).sort(byExpiryThenName).slice(0, 6);
+    if (!cands.length) { chatPush('bot', '物品里还没有可以减的东西。'); return; }
+    chatPush('bot', `要减哪件？<span class="muted">下次可以直接说「${esc(r.verb)}一瓶牛奶」</span>`,
+      [...cands.map((it) => ({ label: `${itemLabel(it)}（剩 ${it.quantity}）`, run: () => consumeItem(it.id, r) })), cancelAct()]);
+    return;
+  }
+  const matches = matchItems(r.name, state.items);
+  if (!matches.length) {
+    chatPush('bot', `物品里没找到「${esc(r.name)}」。`, [
+      { label: '按新增登记', primary: true, run: () => openAddFromSentence({ ...r, intent: 'add', expiryMentioned: false }) },
+      cancelAct(),
+    ]);
+    return;
+  }
+  if (matches.length === 1) { consumeItem(matches[0].id, r); return; }
+  chatPush('bot', `有 ${matches.length} 条「${esc(r.name)}」，从哪条减？`, [
+    ...matches.slice(0, 6).map((it, i) => ({
+      label: `${itemLabel(it)}（剩 ${it.quantity}）${i === 0 && it.expiry ? ' · 最早到期' : ''}`,
+      primary: i === 0,
+      run: () => consumeItem(it.id, r),
+    })),
+    cancelAct(),
+  ]);
+}
+
+function consumeItem(id, r) {
+  const it = state.items.find((x) => x.id === id);
+  if (!it) { chatPush('bot', '这件物品已经不在了。'); return; }
+  const who = `「${esc(it.name)}」${it.location ? `（${esc(it.location)}）` : ''}`;
+  const unit = esc(r.unit || '');
+  const zeroActs = [
+    { label: '保留，数量记为 0（提醒补货）', primary: true, run: () => setQty(id, () => 0) },
+    { label: '删除这件物品', danger: true, run: () => removeItemWithUndo(id) },
+    cancelAct(),
+  ];
+  if (it.quantity === 0) { chatPush('bot', `${who}库存已经是 0 了。`, [zeroActs[1], cancelAct()]); return; }
+  const n = r.all ? it.quantity : Math.max(1, r.qty ?? 1);
+  if (n > it.quantity) {
+    chatPush('bot', `${who}库存只有 ${it.quantity}${unit}，没法减 ${n}${unit}。可以改个数量再说一遍，或者直接清零：`, zeroActs);
+    return;
+  }
+  const after = it.quantity - n;
+  if (after === 0) { chatPush('bot', `${who}${r.all ? '用完' : `减 ${n}${unit} `}后是 0，要怎么处理？`, zeroActs); return; }
+  chatPush('bot', `${who}${it.quantity} → <b>${after}</b>`, [
+    { label: '确认', primary: true, run: () => setQty(id, (cur) => Math.max(0, cur - n)) },
+    cancelAct(),
+  ]);
+}
+
+async function setQty(id, fn) {
+  const it = state.items.find((x) => x.id === id);
+  if (!it) { chatPush('bot', '这件物品已经不在了。'); return; }
+  const from = it.quantity;
+  const to = Math.min(9999, fn(from));
+  const data = { ...it, quantity: to, updatedAt: new Date().toISOString() };
+  await dbPut('items', data);
+  Object.assign(it, data);
+  render();
+  chatPush('bot', `✅ 「${esc(it.name)}」${from} → ${to}${to === 0 ? '，记得补货' : ''}`);
+  toast(`「${it.name}」${from} → ${to}`, async () => {
+    const cur = state.items.find((x) => x.id === id);
+    if (!cur) return;
+    const back = { ...cur, quantity: from };
+    await dbPut('items', back);
+    Object.assign(cur, back);
+    chatPush('bot', `↩️ 已撤销，「${esc(cur.name)}」恢复为 ${from}`);
+  });
+}
+
+async function removeItemWithUndo(id) {
+  const it = state.items.find((x) => x.id === id);
+  if (!it) { chatPush('bot', '这件物品已经不在了。'); return; }
+  const rec = state.reminderRecords.get(id);
+  await deleteItem(id);
+  render();
+  chatPush('bot', `🗑️ 已删除「${esc(it.name)}」`);
+  toast(`已删除「${it.name}」`, async () => {
+    await dbPut('items', it);
+    state.items.push(it);
+    if (rec) { await dbPut('reminders', rec); state.reminderRecords.set(id, rec); }
+    chatPush('bot', `↩️ 已恢复「${esc(it.name)}」`);
+  });
+}
+
+/* ---- 记账 ---- */
+function chatMoney(r) {
+  const kindLabel = r.intent === 'income' ? '收入' : '支出';
+  const rows = [['类型', kindLabel], ['金额', fmtMoney(r.amount)], ['分类', r.category], ['日期', fmtFull(r.date)]];
+  if (r.note) rows.push(['备注', r.note]);
+  openEntryForm(null, {
+    prefill: { kind: r.intent, amount: r.amount, category: r.category, date: r.date, note: r.note },
+    recognized: recogHtml(rows),
+    onSaved: (e) => chatPush('bot', `✅ 已记账：${e.kind === 'income' ? '收入' : '支出'} ${fmtMoney(e.amount)} · ${esc(e.category)}${e.note ? ` · ${esc(e.note)}` : ''}`),
+  });
+  chatPush('bot', `已打开记账表单：${kindLabel} ${fmtMoney(r.amount)} · ${esc(r.category)}，核对后点「保存」。`);
 }
 
 /* ---------- 提醒汇总 ---------- */
@@ -477,9 +693,20 @@ function closeSheet() {
 }
 
 /* ---------- 物品表单 ---------- */
-function openItemForm(item) {
+// opts.prefill：一句话登记识别出的值；opts.recognized：表单顶部的识别结果 HTML；opts.onSaved：保存后回调
+function openItemForm(item, opts = {}) {
   const isNew = !item;
+  const pre = opts.prefill || {};
   const defaultExpiry = (() => { const d = new Date(); d.setMonth(d.getMonth() + 3); return formatDay(d); })();
+  const v = {
+    name: item?.name ?? pre.name ?? '',
+    quantity: item?.quantity ?? pre.quantity ?? 1,
+    category: item?.category ?? pre.category ?? '',
+    location: item?.location ?? pre.location ?? '',
+    note: item?.note ?? pre.note ?? '',
+    hasExpiry: isNew ? (pre.hasExpiry ?? true) : !!item.expiry,
+    expiry: item?.expiry || ('expiry' in pre ? (pre.expiry || '') : defaultExpiry),
+  };
   let photo = item?.photo ?? null;
   let tempUrl = null;
 
@@ -489,6 +716,7 @@ function openItemForm(item) {
       <h2>${isNew ? '添加物品' : '编辑物品'}</h2>
       <button class="link" id="save-item">保存</button>
     </div>
+    ${opts.recognized || ''}
     <div class="photo-box">
       <div class="photo-preview" id="photo-preview"></div>
       <div class="photo-actions">
@@ -497,30 +725,30 @@ function openItemForm(item) {
       </div>
     </div>
     <div class="field-group">
-      <div class="field"><label for="f-name">名称</label><input type="text" id="f-name" placeholder="必填" maxlength="60" value="${esc(item?.name)}"></div>
+      <div class="field"><label for="f-name">名称</label><input type="text" id="f-name" placeholder="必填" maxlength="60" value="${esc(v.name)}"></div>
       <div class="field"><label>数量</label>
         <div class="stepper">
           <button type="button" data-step="-1">−</button>
-          <input type="text" inputmode="numeric" id="f-qty" value="${item?.quantity ?? 1}">
+          <input type="text" inputmode="numeric" id="f-qty" value="${v.quantity}">
           <button type="button" data-step="1">＋</button>
         </div>
       </div>
     </div>
     <div class="field-group">
-      <div class="field"><label for="f-category">类型</label><input type="text" id="f-category" placeholder="如 药品、食品、日用" maxlength="20" value="${esc(item?.category)}"></div>
+      <div class="field"><label for="f-category">类型</label><input type="text" id="f-category" placeholder="如 药品、食品、日用" maxlength="20" value="${esc(v.category)}"></div>
       <div class="quick" data-for="f-category"></div>
-      <div class="field"><label for="f-location">位置</label><input type="text" id="f-location" placeholder="如 客厅抽屉、冰箱" maxlength="30" value="${esc(item?.location)}"></div>
+      <div class="field"><label for="f-location">位置</label><input type="text" id="f-location" placeholder="如 客厅抽屉、冰箱" maxlength="30" value="${esc(v.location)}"></div>
       <div class="quick" data-for="f-location"></div>
     </div>
     <div class="field-group">
       <div class="field"><label>设置到期日</label>
-        <span class="switch"><input type="checkbox" id="f-has-expiry" ${isNew || item.expiry ? 'checked' : ''}><span></span></span>
+        <span class="switch"><input type="checkbox" id="f-has-expiry" ${v.hasExpiry ? 'checked' : ''}><span></span></span>
       </div>
-      <div class="field" id="expiry-row"><label for="f-expiry">到期日</label><input type="date" id="f-expiry" value="${item?.expiry || defaultExpiry}"></div>
+      <div class="field" id="expiry-row"><label for="f-expiry">到期日</label><input type="date" id="f-expiry" value="${v.expiry}"></div>
     </div>
     <p class="hint" id="expiry-hint"></p>
     <div class="field-group">
-      <div class="field"><textarea id="f-note" placeholder="备注：规格、购买渠道等" maxlength="300">${esc(item?.note)}</textarea></div>
+      <div class="field"><textarea id="f-note" placeholder="备注：规格、购买渠道等" maxlength="300">${esc(v.note)}</textarea></div>
     </div>
     ${isNew ? '' : `<button class="danger-btn" id="delete-item">删除物品</button>`}
   `, (root) => {
@@ -537,10 +765,15 @@ function openItemForm(item) {
       $('#photo-remove', root).hidden = !photo;
     };
     const sync = () => {
-      saveBtn.disabled = !nameEl.value.trim();
+      const needDate = hasExpEl.checked && !expEl.value;
+      saveBtn.disabled = !nameEl.value.trim() || needDate;
       $('#expiry-row', root).hidden = !hasExpEl.checked;
+      $('#expiry-row', root).classList.toggle('warn', needDate);
+      $('#expiry-hint', root).classList.toggle('warn-text', needDate);
       let hint = '不设到期日则不会提醒';
-      if (hasExpEl.checked && expEl.value) {
+      if (needDate) {
+        hint = pre.expiryText ? `没听懂到期日「${pre.expiryText}」，请手动选择；不需要提醒就关掉开关` : '请选择到期日；不需要提醒就关掉开关';
+      } else if (hasExpEl.checked && expEl.value) {
         const start = reminderStart(expEl.value);
         hint = start <= todayStr()
           ? '已进入到期前 1 个月，保存后会出现在「提醒」页'
@@ -574,6 +807,7 @@ function openItemForm(item) {
     nameEl.addEventListener('input', sync);
     hasExpEl.addEventListener('change', sync);
     expEl.addEventListener('change', sync);
+    expEl.addEventListener('input', sync);
 
     root.querySelectorAll('[data-step]').forEach((b) => b.addEventListener('click', () => {
       const v = Math.max(0, Math.min(9999, (parseInt(qtyEl.value, 10) || 0) + Number(b.dataset.step)));
@@ -612,6 +846,7 @@ function openItemForm(item) {
       closeSheet();
       render();
       toast(isNew ? '已添加' : '已保存');
+      opts.onSaved?.(data);
     });
 
     $('#delete-item', root)?.addEventListener('click', async () => {
@@ -636,11 +871,13 @@ async function deleteItem(id) {
 }
 
 /* ---------- 记账表单 ---------- */
-function openEntryForm(entry) {
+function openEntryForm(entry, opts = {}) {
   const isNew = !entry;
-  let kind = entry?.kind ?? 'expense';
-  let category = entry?.category ?? CATEGORIES[kind][0][0];
-  const defaultDate = state.month === todayStr().slice(0, 7) ? todayStr() : `${state.month}-01`;
+  const pre = opts.prefill || {};
+  let kind = entry?.kind ?? pre.kind ?? 'expense';
+  let category = entry?.category ?? pre.category ?? CATEGORIES[kind][0][0];
+  const defaultDate = pre.date ?? (state.month === todayStr().slice(0, 7) ? todayStr() : `${state.month}-01`);
+  const amountText = entry ? centsToText(entry.amount) : pre.amount ? centsToText(pre.amount) : '';
 
   openSheet(`
     <div class="sheet-head">
@@ -648,20 +885,21 @@ function openEntryForm(entry) {
       <h2>${isNew ? '记一笔' : '编辑记录'}</h2>
       <button class="link" id="save-entry">保存</button>
     </div>
+    ${opts.recognized || ''}
     <div class="segmented" id="kind-seg">
       <button data-kind="expense">支出</button>
       <button data-kind="income">收入</button>
     </div>
     <div class="field-group amount-input">
       <span>¥</span>
-      <input type="text" inputmode="decimal" id="e-amount" placeholder="0.00" autocomplete="off" value="${entry ? centsToText(entry.amount) : ''}">
+      <input type="text" inputmode="decimal" id="e-amount" placeholder="0.00" autocomplete="off" value="${amountText}">
     </div>
     <p class="error" id="amount-error" hidden>请输入大于 0 的金额，最多两位小数</p>
     <div class="field-label">分类</div>
     <div class="field-group"><div class="cat-grid" id="cat-grid"></div></div>
     <div class="field-group">
       <div class="field"><label for="e-date">日期</label><input type="date" id="e-date" value="${entry?.date ?? defaultDate}"></div>
-      <div class="field"><label for="e-note">备注</label><input type="text" id="e-note" maxlength="100" placeholder="可选" value="${esc(entry?.note)}"></div>
+      <div class="field"><label for="e-note">备注</label><input type="text" id="e-note" maxlength="100" placeholder="可选" value="${esc(entry?.note ?? pre.note)}"></div>
     </div>
     ${isNew ? '' : `<button class="danger-btn" id="delete-entry">删除这笔记录</button>`}
   `, (root) => {
@@ -691,7 +929,7 @@ function openEntryForm(entry) {
       category = b.dataset.cat; drawKind();
     });
     amountEl.addEventListener('input', sync);
-    if (isNew) setTimeout(() => amountEl.focus(), 300);
+    if (isNew && !amountText) setTimeout(() => amountEl.focus(), 300);
 
     saveBtn.addEventListener('click', async () => {
       const amount = parseAmount(amountEl.value);
@@ -710,6 +948,7 @@ function openEntryForm(entry) {
       closeSheet();
       render();
       toast(isNew ? '已记录' : '已保存');
+      opts.onSaved?.(data);
     });
 
     $('#delete-entry', root)?.addEventListener('click', async () => {
@@ -817,6 +1056,20 @@ const actions = {
   'new-entry': () => openEntryForm(null),
   'edit-entry': (el) => openEntryForm(state.entries.find((x) => x.id === el.dataset.id)),
   'close-sheet': () => closeSheet(),
+  'chat-act': (el) => {
+    const key = el.dataset.key;
+    const run = chatActs.get(key);
+    const msg = state.chat.find((m) => m.id === Number(key.split(':')[0]));
+    if (msg) { msg.done = true; msg.actions.forEach((_, i) => chatActs.delete(`${msg.id}:${i}`)); }
+    drawChat();
+    run?.();
+  },
+  'chat-example': (el) => {
+    const input = $('#chat-input');
+    input.value = state.chatDraft = el.textContent;
+    input.focus();
+  },
+  'chat-clear': () => { state.chat = []; chatActs.clear(); drawChat(); },
   month: (el) => {
     const [y, m] = state.month.split('-').map(Number);
     const d = new Date(y, m - 1 + Number(el.dataset.delta), 1);
@@ -861,6 +1114,12 @@ document.addEventListener('click', (e) => {
 
 document.addEventListener('input', (e) => {
   if (e.target.id === 'search') { state.search = e.target.value; renderItemList(); }
+  if (e.target.id === 'chat-input') state.chatDraft = e.target.value;
+});
+document.addEventListener('submit', (e) => {
+  if (e.target.id !== 'chat-form') return;
+  e.preventDefault();
+  handleSentence($('#chat-input').value);
 });
 document.addEventListener('change', (e) => {
   if (e.target.id === 'import-file' && e.target.files?.[0]) {
