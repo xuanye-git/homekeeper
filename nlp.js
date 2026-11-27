@@ -343,3 +343,16 @@ export function guessByVerb(verb, items) {
   if (!list.length) list = items.filter((it) => it.quantity > 0);
   return list;
 }
+
+/* ---------- 备忘 ---------- */
+// 「备忘：xxx」「待办 xxx」去掉前缀存正文；「别忘了 / 提醒我」整句存，读起来更自然
+const MEMO_STRIP = /^(?:帮我)?(?:存到备忘录?|记到备忘录?|加到备忘录?|记个备忘|备忘录?|待办|todo)\s*[：:，,、\s]*/i;
+const MEMO_KEEP = /^(?:别忘了|别忘记|提醒我|记得)/;
+/** 是备忘就返回要存的正文，否则返回 null */
+export function parseMemo(input) {
+  const t = String(input || '').trim();
+  const m = t.match(MEMO_STRIP);
+  if (m) return t.slice(m[0].length).trim() || null;
+  if (MEMO_KEEP.test(t) && t.length > 3) return t;
+  return null;
+}

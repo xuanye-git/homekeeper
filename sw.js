@@ -1,6 +1,6 @@
 // 离线缓存：先用缓存秒开，后台再拉新版本（下次打开生效）
 // 发布新版本时把 VERSION 加 1
-const VERSION = 'v7';
+const VERSION = 'v8';
 const CACHE = `homekeeper-${VERSION}`;
 const ASSETS = [
   './', './index.html', './app.js', './expiry.js', './nlp.js', './styles.css', './manifest.webmanifest',

@@ -2,25 +2,31 @@ import {
   expiryStatus, needsAttention, reminderStart, reminderStage, buildReminders,
   STAGE_LABELS, todayStr, parseDay, formatDay,
 } from './expiry.js';
-import { parseSentence, matchItems, guessByVerb } from './nlp.js';
+import { parseSentence, matchItems, guessByVerb, parseMemo } from './nlp.js';
 
 /* =========================================================
  * 存储：IndexedDB（照片以 Blob 存）
  * ========================================================= */
 const DB_NAME = 'homekeeper';
-const STORES = ['items', 'entries', 'reminders'];
+const STORES = ['items', 'entries', 'reminders', 'memos'];
 let dbPromise;
 
 function openDB() {
   dbPromise ??= new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    // v2：新增 memos 表；升级时只补建缺少的表，旧数据不动
+    const req = indexedDB.open(DB_NAME, 2);
     req.onupgradeneeded = () => {
       for (const s of STORES) {
         if (!req.result.objectStoreNames.contains(s)) req.result.createObjectStore(s, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => db.close(); // 新版本页面要升级时让出连接
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error('数据库被旧页面占用，请关闭其他打开的家管家页面后重试'));
   });
   return dbPromise;
 }
@@ -126,6 +132,8 @@ const state = {
   itemGroup: loadPref('hk-item-group', 'none'), // none | category | location
   groupValue: null, // null = 全部；'' = 未分类/未设置
   chat: [],      // 一句话登记的对话记录（只在内存里，刷新即清空）
+  memos: [],
+  memoSearch: '',
   chatDraft: '',
   search: '',
   month: todayStr().slice(0, 7), // YYYY-MM
@@ -157,7 +165,7 @@ function groupValues(field) {
  * ========================================================= */
 function render() {
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === state.tab));
-  const views = { chat: renderChat, items: renderItems, reminders: renderReminders, ledger: renderLedger, settings: renderSettings };
+  const views = { chat: renderChat, memos: renderMemos, items: renderItems, reminders: renderReminders, ledger: renderLedger, settings: renderSettings };
   document.body.classList.toggle('on-chat', state.tab === 'chat');
   views[state.tab]();
   updateBadge();
@@ -293,15 +301,16 @@ const CHAT_EXAMPLES = ['买了两瓶牛奶放冰箱，保质期到下周一', '�
 let chatSeq = 0;
 const chatActs = new Map(); // "消息id:按钮序号" -> 回调
 
-function chatPush(role, html, actions = []) {
+function chatPush(role, html, actions = [], meta = {}) {
   const id = ++chatSeq;
   actions.forEach((a, i) => chatActs.set(`${id}:${i}`, a.run));
-  state.chat.push({ id, role, html, done: false, actions: actions.map(({ label, primary, danger }) => ({ label, primary, danger })) });
+  state.chat.push({ id, role, html, done: false, ...meta, actions: actions.map(({ label, primary, danger }) => ({ label, primary, danger })) });
   while (state.chat.length > 12) {
     const old = state.chat.shift();
     old.actions.forEach((_, i) => chatActs.delete(`${old.id}:${i}`));
   }
   drawChat();
+  return id;
 }
 
 function renderChat() {
@@ -330,7 +339,8 @@ function drawChat() {
     return;
   }
   log.innerHTML = state.chat.map((m) => `<div class="msg ${m.role}"><div class="bubble">${m.html}${m.actions.length ? `<div class="msg-acts">${m.actions.map((a, i) =>
-    `<button class="${a.primary ? 'primary' : ''}${a.danger ? ' danger' : ''}" data-action="chat-act" data-key="${m.id}:${i}" ${m.done ? 'disabled' : ''}>${esc(a.label)}</button>`).join('')}</div>` : ''}</div></div>`).join('')
+    `<button class="${a.primary ? 'primary' : ''}${a.danger ? ' danger' : ''}" data-action="chat-act" data-key="${m.id}:${i}" ${m.done ? 'disabled' : ''}>${esc(a.label)}</button>`).join('')}</div>` : ''}</div>${
+    m.role === 'me' ? `<button class="to-memo" data-action="chat-memo" data-mid="${m.id}" ${m.memoId ? 'disabled' : ''}>${m.memoId ? '✓ 已存到备忘录' : '📝 存到备忘录'}</button>` : ''}</div>`).join('')
   ;
   const clearBtn = $('#top-actions');
   if (clearBtn && state.tab === 'chat' && !clearBtn.innerHTML) clearBtn.innerHTML = `<button class="link-btn" data-action="chat-clear">清空</button>`;
@@ -340,13 +350,15 @@ function drawChat() {
 function handleSentence(text) {
   text = text.trim();
   if (!text) return;
-  chatPush('me', esc(text));
-  const r = parseSentence(text);
+  const me = chatPush('me', esc(text), [], { raw: text });
+  const memoText = parseMemo(text);
+  const r = memoText ? { intent: 'memo' } : parseSentence(text);
   // 没听懂时原话留在输入框里，方便改几个字重试
   state.chatDraft = r.intent === 'unknown' ? text : '';
   const input = $('#chat-input');
   if (input) { input.value = state.chatDraft; if (r.intent !== 'unknown') input.blur(); }
-  ({ add: chatAdd, consume: chatConsume, expense: chatMoney, income: chatMoney }[r.intent] || chatUnknown)(r);
+  if (memoText) { memoFromChat(memoText, me); return; }
+  ({ add: chatAdd, consume: chatConsume, expense: chatMoney, income: chatMoney }[r.intent] || chatUnknown)(r, me);
 }
 
 const itemLabel = (it) => `${it.name}${it.location ? ` · ${it.location}` : ''}${it.expiry ? ` · ${fmtMD(it.expiry)}到期` : ''}`;
@@ -361,10 +373,38 @@ function recogHtml(rows, warns = [], leftover = '') {
   </div>`;
 }
 
-function chatUnknown(r) {
-  chatPush('bot', `没听懂这句话。可以这样说：<br>· 买了两瓶牛奶，放冰箱，保质期到下周一<br>· 喝掉一瓶牛奶<br>· 午饭花了35<br><span class="muted">原话还在输入框里，改几个字再发就行。</span>`, [
-    { label: '手动填写', run: () => openItemForm(null, { prefill: { note: r.raw }, onSaved: addedMsg }) },
+function chatUnknown(r, me) {
+  chatPush('bot', `没听懂这句话。可以这样说：<br>· 买了两瓶牛奶，放冰箱，保质期到下周一<br>· 喝掉一瓶牛奶<br>· 午饭花了35<br>· 备忘：周六带孩子打疫苗<br><span class="muted">原话还在输入框里，改几个字再发就行；也可以直接存成备忘。</span>`, [
+    { label: '存到备忘录', primary: true, run: () => { memoFromChat(r.raw, me); clearDraft(r.raw); } },
+    { label: '当物品手动填写', run: () => openItemForm(null, { prefill: { note: r.raw }, onSaved: addedMsg }) },
   ]);
+}
+
+function clearDraft(text) {
+  if (state.chatDraft !== text) return;
+  state.chatDraft = '';
+  const input = $('#chat-input');
+  if (input) input.value = '';
+}
+
+/* ---- 存到备忘录 ---- */
+async function memoFromChat(text, msgId) {
+  const msg = state.chat.find((m) => m.id === msgId);
+  if (msg?.memoId) return;
+  const now = new Date().toISOString();
+  const memo = { id: uid(), text, pinned: false, source: 'chat', createdAt: now, updatedAt: now };
+  await dbPut('memos', memo);
+  state.memos.push(memo);
+  if (msg) msg.memoId = memo.id;
+  chatPush('bot', `📝 已存到备忘录：「${esc(text.length > 40 ? text.slice(0, 40) + '…' : text)}」`, [
+    { label: '去备忘录看看', run: () => { state.tab = 'memos'; window.scrollTo(0, 0); render(); } },
+  ]);
+  toast('已存到备忘录', async () => {
+    await dbDel('memos', memo.id);
+    state.memos = state.memos.filter((x) => x.id !== memo.id);
+    if (msg) msg.memoId = null;
+    chatPush('bot', '↩️ 已撤销，没有存到备忘录');
+  });
 }
 
 function addedMsg(it) {
@@ -505,6 +545,106 @@ function chatMoney(r) {
     onSaved: (e) => chatPush('bot', `✅ 已记账：${e.kind === 'income' ? '收入' : '支出'} ${fmtMoney(e.amount)} · ${esc(e.category)}${e.note ? ` · ${esc(e.note)}` : ''}`),
   });
   chatPush('bot', `已打开记账表单：${kindLabel} ${fmtMoney(r.amount)} · ${esc(r.category)}，核对后点「保存」。`);
+}
+
+/* ---------- 备忘录 ---------- */
+function fmtTime(iso) {
+  const d = new Date(iso);
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  const day = formatDay(d);
+  const today = todayStr();
+  const yesterday = formatDay(new Date(Date.now() - 86400000));
+  if (day === today) return `今天 ${hm}`;
+  if (day === yesterday) return `昨天 ${hm}`;
+  if (d.getFullYear() === new Date().getFullYear()) return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+function renderMemos() {
+  setHeader('备忘录', `<button class="icon-btn plus" data-action="new-memo" aria-label="新建备忘">＋</button>`);
+  $('#view').innerHTML = `
+    <input class="search" id="memo-search" type="search" placeholder="搜索备忘" value="${esc(state.memoSearch)}">
+    <div id="memo-list"></div>`;
+  renderMemoList();
+}
+
+function renderMemoList() {
+  const q = state.memoSearch.trim().toLowerCase();
+  const list = state.memos
+    .filter((m) => !q || m.text.toLowerCase().includes(q))
+    .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
+  const box = $('#memo-list');
+  if (!list.length) {
+    box.innerHTML = state.memos.length
+      ? `<div class="empty"><b>没有符合条件的备忘</b></div>`
+      : `<div class="empty"><div class="big">📝</div><b>还没有备忘</b>点右上角 ＋ 新建，或在「对话」里说「备忘：……」</div>`;
+    return;
+  }
+  box.innerHTML = `<div class="memo-list">${list.map((m) => `
+    <button class="memo" data-action="edit-memo" data-id="${m.id}">
+      <div class="memo-text">${esc(m.text)}</div>
+      <div class="memo-meta">${m.pinned ? '<span class="pin">📌 置顶</span>' : ''}<span>${fmtTime(m.updatedAt)}</span>${m.source === 'chat' ? '<span>来自对话</span>' : ''}</div>
+    </button>`).join('')}</div>
+    <p class="hint">共 ${list.length} 条</p>`;
+}
+
+function openMemoForm(memo) {
+  const isNew = !memo;
+  openSheet(`
+    <div class="sheet-head">
+      <button class="link" data-action="close-sheet">取消</button>
+      <h2>${isNew ? '新建备忘' : '编辑备忘'}</h2>
+      <button class="link" id="save-memo">保存</button>
+    </div>
+    <div class="field-group">
+      <div class="field"><textarea id="m-text" class="memo-input" placeholder="写点什么…" maxlength="2000">${esc(memo?.text)}</textarea></div>
+    </div>
+    <div class="field-group">
+      <div class="field"><label>置顶</label>
+        <span class="switch"><input type="checkbox" id="m-pin" ${memo?.pinned ? 'checked' : ''}><span></span></span>
+      </div>
+    </div>
+    ${isNew ? '' : `<p class="hint">创建于 ${fmtTime(memo.createdAt)}${memo.source === 'chat' ? '，来自对话' : ''}</p>
+    <button class="danger-btn" id="delete-memo">删除备忘</button>`}
+  `, (root) => {
+    const textEl = $('#m-text', root);
+    const saveBtn = $('#save-memo', root);
+    const sync = () => { saveBtn.disabled = !textEl.value.trim(); };
+    sync();
+    textEl.addEventListener('input', sync);
+    if (isNew) setTimeout(() => textEl.focus(), 300);
+
+    saveBtn.addEventListener('click', async () => {
+      const text = textEl.value.trim();
+      if (!text) return;
+      const pinned = $('#m-pin', root).checked;
+      const now = new Date().toISOString();
+      // 只改了置顶不算修改时间
+      const changed = !memo || memo.text !== text;
+      const data = {
+        ...(memo || { id: uid(), source: 'manual', createdAt: now }),
+        text, pinned,
+        updatedAt: changed ? now : memo.updatedAt,
+      };
+      await dbPut('memos', data);
+      const idx = state.memos.findIndex((x) => x.id === data.id);
+      if (idx >= 0) state.memos[idx] = data; else state.memos.push(data);
+      closeSheet();
+      render();
+      toast(isNew ? '已保存' : '已更新');
+    });
+
+    $('#delete-memo', root)?.addEventListener('click', async () => {
+      await dbDel('memos', memo.id);
+      state.memos = state.memos.filter((x) => x.id !== memo.id);
+      closeSheet();
+      render();
+      toast('已删除备忘', async () => {
+        await dbPut('memos', memo);
+        state.memos.push(memo);
+      });
+    });
+  });
 }
 
 /* ---------- 提醒汇总 ---------- */
@@ -658,6 +798,7 @@ async function renderSettings() {
     <div class="list">
       <div class="kv"><span>物品</span><span>${state.items.length} 件</span></div>
       <div class="kv"><span>记账</span><span>${state.entries.length} 笔</span></div>
+      <div class="kv"><span>备忘</span><span>${state.memos.length} 条</span></div>
       <div class="kv"><span>已添加到主屏幕</span><span>${standalone ? '是' : '否'}</span></div>
       <div class="kv"><span>持久化存储</span><span>${persisted}</span></div>
     </div>
@@ -998,7 +1139,7 @@ async function exportBackup() {
   const items = await Promise.all(state.items.map(async (it) => ({ ...it, photo: it.photo ? await blobToDataUrl(it.photo) : null })));
   const payload = {
     app: 'homekeeper', version: 1, exportedAt: new Date().toISOString(),
-    items, entries: state.entries, reminders: [...state.reminderRecords.values()],
+    items, entries: state.entries, reminders: [...state.reminderRecords.values()], memos: state.memos,
   };
   const name = `家管家备份-${todayStr()}.json`;
   const file = new File([JSON.stringify(payload)], name, { type: 'application/json' });
@@ -1017,7 +1158,7 @@ async function importBackup(file) {
   let data;
   try { data = JSON.parse(await file.text()); } catch { toast('文件不是有效的备份'); return; }
   if (data?.app !== 'homekeeper' || !Array.isArray(data.items) || !Array.isArray(data.entries)) { toast('文件不是家管家的备份'); return; }
-  if (!confirm(`备份时间：${new Date(data.exportedAt).toLocaleString('zh-CN')}\n物品 ${data.items.length} 件，记账 ${data.entries.length} 笔。\n\n导入会覆盖当前所有数据，确定继续？`)) return;
+  if (!confirm(`备份时间：${new Date(data.exportedAt).toLocaleString('zh-CN')}\n物品 ${data.items.length} 件，记账 ${data.entries.length} 笔，备忘 ${(data.memos || []).length} 条。\n\n导入会覆盖当前所有数据，确定继续？`)) return;
 
   const items = await Promise.all(data.items.map(async (it) => ({
     ...it, photo: it.photo ? await (await fetch(it.photo)).blob() : null,
@@ -1026,6 +1167,7 @@ async function importBackup(file) {
   for (const it of items) await dbPut('items', it);
   for (const e of data.entries) await dbPut('entries', e);
   for (const r of data.reminders || []) await dbPut('reminders', r);
+  for (const m of data.memos || []) await dbPut('memos', m);
   await loadAll();
   render();
   toast('导入完成');
@@ -1079,6 +1221,12 @@ const actions = {
     input.focus();
   },
   'chat-clear': () => { state.chat = []; chatActs.clear(); render(); },
+  'chat-memo': (el) => {
+    const msg = state.chat.find((m) => m.id === Number(el.dataset.mid));
+    if (msg?.raw) memoFromChat(msg.raw, msg.id);
+  },
+  'new-memo': () => openMemoForm(null),
+  'edit-memo': (el) => openMemoForm(state.memos.find((m) => m.id === el.dataset.id)),
   month: (el) => {
     const [y, m] = state.month.split('-').map(Number);
     const d = new Date(y, m - 1 + Number(el.dataset.delta), 1);
@@ -1106,7 +1254,7 @@ const actions = {
   },
   export: () => exportBackup().catch((e) => toast('导出失败：' + e.message)),
   wipe: async () => {
-    if (!confirm('将删除所有物品、记账和提醒记录，且无法恢复。\n建议先导出备份。确定清空？')) return;
+    if (!confirm('将删除所有物品、记账、备忘和提醒记录，且无法恢复。\n建议先导出备份。确定清空？')) return;
     if (!confirm('再确认一次：真的清空所有数据？')) return;
     for (const s of STORES) await dbClear(s);
     await loadAll();
@@ -1124,6 +1272,7 @@ document.addEventListener('click', (e) => {
 document.addEventListener('input', (e) => {
   if (e.target.id === 'search') { state.search = e.target.value; renderItemList(); }
   if (e.target.id === 'chat-input') state.chatDraft = e.target.value;
+  if (e.target.id === 'memo-search') { state.memoSearch = e.target.value; renderMemoList(); }
 });
 document.addEventListener('submit', (e) => {
   if (e.target.id !== 'chat-form') return;
@@ -1148,9 +1297,10 @@ document.addEventListener('visibilitychange', () => {
  * 启动
  * ========================================================= */
 async function loadAll() {
-  const [items, entries, recs] = await Promise.all(STORES.map(dbAll));
+  const [items, entries, recs, memos] = await Promise.all(STORES.map(dbAll));
   state.items = items;
   state.entries = entries;
+  state.memos = memos;
   state.reminderRecords = new Map(recs.map((r) => [r.id, r]));
 }
 
