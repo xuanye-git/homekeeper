@@ -297,7 +297,7 @@ function itemRowHtml(it) {
 /* =========================================================
  * 一句话登记（对话）：规则解析见 nlp.js，所有改动都要用户点按钮/保存才生效
  * ========================================================= */
-const CHAT_EXAMPLES = ['买了两瓶牛奶放冰箱，保质期到下周一', '今天喝掉一瓶牛奶', '午饭花了35'];
+const CHAT_EXAMPLES = ['买了两瓶牛奶放冰箱，保质期到下周一', '今天喝掉一瓶牛奶', '午饭花了35', '备忘：周六带孩子打疫苗'];
 let chatSeq = 0;
 const chatActs = new Map(); // "消息id:按钮序号" -> 回调
 
@@ -318,7 +318,7 @@ function renderChat() {
   $('#view').innerHTML = `
     <div class="chat-log" id="chat-log"></div>
     <form class="chat-bar" id="chat-form" autocomplete="off">
-      <input id="chat-input" type="text" enterkeyhint="send" placeholder="说一句话登记（可用键盘 🎤）" value="${esc(state.chatDraft)}">
+      <input id="chat-input" type="text" enterkeyhint="send" placeholder="说一句话：登记、记账、备忘" value="${esc(state.chatDraft)}">
       <button type="submit" aria-label="发送">↑</button>
     </form>`;
   // 输入框固定在 tab 栏上方
@@ -332,8 +332,8 @@ function drawChat() {
   if (!state.chat.length) {
     log.innerHTML = `<div class="chat-intro">
       <div class="big">💬</div>
-      <b>说一句话就能登记</b>
-      <p>新增物品、减库存、记账都可以，识别后会让你确认，不会直接改数据。点输入框后可以用键盘上的 🎤 语音输入。</p>
+      <b>说一句话就能搞定</b>
+      <p>登记物品、减库存、记账、存备忘都可以。物品和记账识别后会让你确认，不会直接改数据；你发的每句话下面都能一键存到备忘录。点输入框后可以用键盘上的 🎤 语音输入。</p>
       <div class="chat-tip"><span>试试这样说：</span>${CHAT_EXAMPLES.map((e) => `<button class="ex" data-action="chat-example">${esc(e)}</button>`).join('')}</div>
     </div>`;
     return;
