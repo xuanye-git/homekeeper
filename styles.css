@@ -267,3 +267,18 @@ main { padding: 4px 16px 24px; max-width: 720px; margin: 0 auto; }
   animation: fade 0.2s ease;
 }
 .toast button { border: 0; background: none; color: #6fe3a1; font-weight: 600; font-size: 15px; }
+
+/* ---------- 类型 / 位置 ---------- */
+.segmented.three { grid-template-columns: repeat(3, 1fr); }
+.view-switch { margin-top: 12px; }
+.chip small { margin-left: 5px; font-size: 12px; opacity: 0.6; font-variant-numeric: tabular-nums; }
+.chip.sm { padding: 4px 11px; font-size: 13px; background: var(--fill); }
+.chip.sm.active { background: var(--accent); }
+.quick { display: flex; gap: 6px; overflow-x: auto; padding: 0 14px 10px; margin-top: -4px; }
+.quick[hidden] { display: none; }
+.quick + .field::before { content: ""; position: absolute; top: 0; left: 14px; right: 0; border-top: 0.5px solid var(--sep); }
+.row-tags { display: flex; gap: 5px; margin: 3px 0 1px; overflow: hidden; }
+.tag { flex: none; max-width: 50%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; padding: 1px 7px; border-radius: 6px; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.tag.loc { background: var(--fill); color: var(--text-2); }
+.chips, .quick { scrollbar-width: none; }
+.chips::-webkit-scrollbar, .quick::-webkit-scrollbar { display: none; }

@@ -122,11 +122,32 @@ const state = {
   entries: [],
   reminderRecords: new Map(),
   itemFilter: 'all',
+  itemGroup: loadPref('hk-item-group', 'none'), // none | category | location
+  groupValue: null, // null = 全部；'' = 未分类/未设置
   search: '',
   month: todayStr().slice(0, 7), // YYYY-MM
 };
 
 const reminders = () => buildReminders(state.items, state.reminderRecords);
+
+function loadPref(key, fallback) { try { return localStorage.getItem(key) || fallback; } catch { return fallback; } }
+function savePref(key, value) { try { localStorage.setItem(key, value); } catch { /* 无痕模式等 */ } }
+
+/* ---------- 类型 / 位置 ---------- */
+const GROUPS = {
+  category: { label: '类型', empty: '未分类' },
+  location: { label: '位置', empty: '未设置位置' },
+};
+const fieldOf = (it, field) => (it[field] || '').trim();
+// 已用过的取值，按物品数从多到少
+function groupValues(field) {
+  const count = new Map();
+  for (const it of state.items) {
+    const v = fieldOf(it, field);
+    if (v) count.set(v, (count.get(v) || 0) + 1);
+  }
+  return [...count].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh'));
+}
 
 /* =========================================================
  * 渲染
@@ -159,9 +180,30 @@ function renderItems() {
   setHeader('物品', `<button class="icon-btn plus" data-action="new-item" aria-label="添加物品">＋</button>`);
   const unread = reminders().filter((r) => r.unread).length;
   const filters = [['all', '全部'], ['attention', '即将到期'], ['expired', '已过期'], ['none', '无到期日']];
+  const views = [['none', '全部'], ['category', '按类型'], ['location', '按位置']];
+
+  let groupChips = '';
+  if (state.itemGroup !== 'none') {
+    const field = state.itemGroup;
+    const values = groupValues(field);
+    const emptyCount = state.items.filter((it) => !fieldOf(it, field)).length;
+    const keys = [...values.map(([v]) => v), ...(emptyCount ? [''] : [])];
+    if (state.groupValue !== null && !keys.includes(state.groupValue)) state.groupValue = null;
+    const chip = (value, label, n) => `<button class="chip ${state.groupValue === value ? 'active' : ''}" data-action="group-value"${value === null ? '' : ` data-value="${esc(value)}"`}>${esc(label)}${n != null ? `<small>${n}</small>` : ''}</button>`;
+    groupChips = `<div class="chips">
+      ${chip(null, '全部')}
+      ${values.map(([v, n]) => chip(v, v, n)).join('')}
+      ${emptyCount ? chip('', GROUPS[field].empty, emptyCount) : ''}
+    </div>`;
+  }
+
   $('#view').innerHTML = `
-    <input class="search" id="search" type="search" placeholder="搜索名称或备注" value="${esc(state.search)}">
+    <input class="search" id="search" type="search" placeholder="搜索名称、类型、位置或备注" value="${esc(state.search)}">
     ${unread > 0 ? `<button class="banner" data-action="tab" data-tab="reminders">⚠️ 有 ${unread} 条未读到期提醒<span class="arrow">›</span></button>` : ''}
+    <div class="segmented three view-switch">
+      ${views.map(([k, l]) => `<button class="${state.itemGroup === k ? 'active' : ''}" data-action="item-group" data-group="${k}">${l}</button>`).join('')}
+    </div>
+    ${groupChips}
     <div class="chips">
       ${filters.map(([k, l]) => `<button class="chip ${state.itemFilter === k ? 'active' : ''}" data-action="item-filter" data-filter="${k}">${l}</button>`).join('')}
     </div>
@@ -169,8 +211,11 @@ function renderItems() {
   renderItemList();
 }
 
+const byExpiryThenName = (a, b) => (a.expiry || '9999') < (b.expiry || '9999') ? -1 : (a.expiry || '9999') > (b.expiry || '9999') ? 1 : a.name.localeCompare(b.name, 'zh');
+
 function renderItemList() {
   const q = state.search.trim().toLowerCase();
+  const field = state.itemGroup !== 'none' ? state.itemGroup : null;
   const list = state.items
     .filter((it) => {
       const s = expiryStatus(it.expiry);
@@ -181,8 +226,9 @@ function renderItemList() {
         default: return true;
       }
     })
-    .filter((it) => !q || it.name.toLowerCase().includes(q) || (it.note || '').toLowerCase().includes(q))
-    .sort((a, b) => (a.expiry || '9999') < (b.expiry || '9999') ? -1 : (a.expiry || '9999') > (b.expiry || '9999') ? 1 : a.name.localeCompare(b.name, 'zh'));
+    .filter((it) => !field || state.groupValue === null || fieldOf(it, field) === state.groupValue)
+    .filter((it) => !q || [it.name, it.note, it.category, it.location].some((v) => (v || '').toLowerCase().includes(q)))
+    .sort(byExpiryThenName);
 
   const box = $('#item-list');
   if (list.length === 0) {
@@ -191,6 +237,23 @@ function renderItemList() {
       : `<div class="empty"><b>没有符合条件的物品</b></div>`;
     return;
   }
+
+  // 按类型/位置查看且选「全部」时分组显示
+  if (field && state.groupValue === null) {
+    const groups = new Map();
+    for (const it of list) {
+      const k = fieldOf(it, field);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(it);
+    }
+    const order = [...groups.keys()].sort((a, b) => (a === '') - (b === '') || groups.get(b).length - groups.get(a).length || a.localeCompare(b, 'zh'));
+    box.innerHTML = order.map((k) => `
+      <div class="section-title"><span>${esc(k || GROUPS[field].empty)}</span><span>${groups.get(k).length} 件</span></div>
+      <div class="list">${groups.get(k).map(itemRowHtml).join('')}</div>`).join('')
+      + `<p class="hint">共 ${list.length} 件，${order.length} 个${GROUPS[field].label}</p>`;
+    return;
+  }
+
   box.innerHTML = `<div class="list" style="margin-top:8px">${list.map(itemRowHtml).join('')}</div>
     <p class="hint">共 ${list.length} 件</p>`;
 }
@@ -212,6 +275,7 @@ function itemRowHtml(it) {
     ${thumbHtml(it)}
     <div class="row-main">
       <div class="row-title">${esc(it.name)}</div>
+      ${it.category || it.location ? `<div class="row-tags">${it.category ? `<span class="tag">${esc(it.category)}</span>` : ''}${it.location ? `<span class="tag loc">📍${esc(it.location)}</span>` : ''}</div>` : ''}
       <div class="row-sub">数量 ${it.quantity}${it.expiry ? ` · ${it.expiry}` : ''}${it.note ? ` · ${esc(it.note)}` : ''}</div>
     </div>
     ${statusBadge(s)}
@@ -443,6 +507,12 @@ function openItemForm(item) {
       </div>
     </div>
     <div class="field-group">
+      <div class="field"><label for="f-category">类型</label><input type="text" id="f-category" placeholder="如 药品、食品、日用" maxlength="20" value="${esc(item?.category)}"></div>
+      <div class="quick" data-for="f-category"></div>
+      <div class="field"><label for="f-location">位置</label><input type="text" id="f-location" placeholder="如 客厅抽屉、冰箱" maxlength="30" value="${esc(item?.location)}"></div>
+      <div class="quick" data-for="f-location"></div>
+    </div>
+    <div class="field-group">
       <div class="field"><label>设置到期日</label>
         <span class="switch"><input type="checkbox" id="f-has-expiry" ${isNew || item.expiry ? 'checked' : ''}><span></span></span>
       </div>
@@ -450,7 +520,7 @@ function openItemForm(item) {
     </div>
     <p class="hint" id="expiry-hint"></p>
     <div class="field-group">
-      <div class="field"><textarea id="f-note" placeholder="备注：存放位置、规格等" maxlength="300">${esc(item?.note)}</textarea></div>
+      <div class="field"><textarea id="f-note" placeholder="备注：规格、购买渠道等" maxlength="300">${esc(item?.note)}</textarea></div>
     </div>
     ${isNew ? '' : `<button class="danger-btn" id="delete-item">删除物品</button>`}
   `, (root) => {
@@ -478,6 +548,27 @@ function openItemForm(item) {
       }
       $('#expiry-hint', root).textContent = hint;
     };
+    // 类型/位置：点已用过的值快速填入
+    const drawQuick = (box) => {
+      const input = $('#' + box.dataset.for, root);
+      const field = box.dataset.for === 'f-category' ? 'category' : 'location';
+      const cur = input.value.trim();
+      const values = groupValues(field).map(([v]) => v);
+      box.hidden = values.length === 0;
+      box.innerHTML = values.map((v) => `<button type="button" class="chip sm ${v === cur ? 'active' : ''}" data-v="${esc(v)}">${esc(v)}</button>`).join('');
+    };
+    root.querySelectorAll('.quick').forEach((box) => {
+      const input = $('#' + box.dataset.for, root);
+      drawQuick(box);
+      input.addEventListener('input', () => drawQuick(box));
+      box.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-v]');
+        if (!b) return;
+        input.value = input.value.trim() === b.dataset.v ? '' : b.dataset.v;
+        drawQuick(box);
+      });
+    });
+
     drawPhoto();
     sync();
     nameEl.addEventListener('input', sync);
@@ -508,6 +599,8 @@ function openItemForm(item) {
         name,
         quantity: Math.max(0, Math.min(9999, parseInt(qtyEl.value, 10) || 0)),
         expiry,
+        category: $('#f-category', root).value.trim(),
+        location: $('#f-location', root).value.trim(),
         note: $('#f-note', root).value.trim(),
         photo,
         createdAt: item?.createdAt ?? now,
@@ -709,6 +802,16 @@ function toast(msg, undo) {
 const actions = {
   tab: (el) => { state.tab = el.dataset.tab; window.scrollTo(0, 0); render(); },
   'item-filter': (el) => { state.itemFilter = el.dataset.filter; renderItems(); },
+  'item-group': (el) => {
+    state.itemGroup = el.dataset.group;
+    state.groupValue = null;
+    savePref('hk-item-group', state.itemGroup);
+    renderItems();
+  },
+  'group-value': (el) => {
+    state.groupValue = el.hasAttribute('data-value') ? el.dataset.value : null;
+    renderItems();
+  },
   'new-item': () => openItemForm(null),
   'edit-item': (el) => openItemForm(state.items.find((x) => x.id === el.dataset.id)),
   'new-entry': () => openEntryForm(null),
