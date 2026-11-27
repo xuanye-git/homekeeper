@@ -1,0 +1,798 @@
+import {
+  expiryStatus, needsAttention, reminderStart, reminderStage, buildReminders,
+  STAGE_LABELS, todayStr, parseDay, formatDay,
+} from './expiry.js';
+
+/* =========================================================
+ * 存储：IndexedDB（照片以 Blob 存）
+ * ========================================================= */
+const DB_NAME = 'homekeeper';
+const STORES = ['items', 'entries', 'reminders'];
+let dbPromise;
+
+function openDB() {
+  dbPromise ??= new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      for (const s of STORES) {
+        if (!req.result.objectStoreNames.contains(s)) req.result.createObjectStore(s, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return dbPromise;
+}
+
+async function dbRun(store, mode, fn) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, mode);
+    const result = fn(tx.objectStore(store));
+    tx.oncomplete = () => resolve(result?.result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+const dbAll = (store) => dbRun(store, 'readonly', (s) => s.getAll());
+const dbPut = (store, obj) => dbRun(store, 'readwrite', (s) => s.put(obj));
+const dbDel = (store, id) => dbRun(store, 'readwrite', (s) => s.delete(id));
+const dbClear = (store) => dbRun(store, 'readwrite', (s) => s.clear());
+
+/* =========================================================
+ * 常量与工具
+ * ========================================================= */
+const CATEGORIES = {
+  expense: [
+    ['餐饮', '🍜'], ['交通', '🚗'], ['购物', '🛍️'], ['日用', '🧻'], ['住房', '🏠'],
+    ['娱乐', '🎮'], ['医疗', '💊'], ['教育', '📚'], ['通讯', '📱'], ['其他', '📦'],
+  ],
+  income: [['工资', '💰'], ['奖金', '🎁'], ['理财', '📈'], ['兼职', '💼'], ['其他', '📦']],
+};
+const CHART_COLORS = ['#2e9e61', '#3b82f6', '#f59e0b', '#ef4444', '#8b5cf6', '#14b8a6', '#ec4899', '#84cc16', '#f97316', '#64748b'];
+const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY' });
+const fmtMoney = (cents) => money.format(cents / 100);
+const catIcon = (kind, name) => (CATEGORIES[kind].find((c) => c[0] === name) || [null, '📦'])[1];
+
+function fmtMD(dayStr) {
+  const d = parseDay(dayStr);
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+function fmtFull(dayStr) {
+  const d = parseDay(dayStr);
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+/** "12.5" → 1250 分；非法或 <= 0 返回 null */
+function parseAmount(text) {
+  const t = String(text).trim().replace(/,/g, '.').replace(/^¥/, '');
+  if (!/^\d+(\.\d{0,2})?$/.test(t)) return null;
+  const [int, frac = ''] = t.split('.');
+  const cents = Number(int) * 100 + Number((frac + '00').slice(0, 2));
+  return cents > 0 && Number.isSafeInteger(cents) ? cents : null;
+}
+const centsToText = (c) => (c % 100 === 0 ? String(c / 100) : (c / 100).toFixed(2));
+
+/** 照片压缩到最长边 1024px，JPEG 0.8 */
+function compressImage(file, max = 1024) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.naturalWidth * scale);
+      canvas.height = Math.round(img.naturalHeight * scale);
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('压缩失败'))), 'image/jpeg', 0.8);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('无法读取图片')); };
+    img.src = url;
+  });
+}
+
+/** 照片 Blob → objectURL 缓存 */
+const photoUrls = new Map();
+function photoUrl(item) {
+  if (!item.photo) return null;
+  const cached = photoUrls.get(item.id);
+  if (cached && cached.blob === item.photo) return cached.url;
+  if (cached) URL.revokeObjectURL(cached.url);
+  const url = URL.createObjectURL(item.photo);
+  photoUrls.set(item.id, { blob: item.photo, url });
+  return url;
+}
+function thumbHtml(item, cls = 'thumb') {
+  const url = photoUrl(item);
+  return `<div class="${cls}">${url ? `<img src="${url}" alt="">` : '📦'}</div>`;
+}
+
+/* =========================================================
+ * 状态
+ * ========================================================= */
+const state = {
+  tab: 'items',
+  items: [],
+  entries: [],
+  reminderRecords: new Map(),
+  itemFilter: 'all',
+  search: '',
+  month: todayStr().slice(0, 7), // YYYY-MM
+};
+
+const reminders = () => buildReminders(state.items, state.reminderRecords);
+
+/* =========================================================
+ * 渲染
+ * ========================================================= */
+function render() {
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === state.tab));
+  const views = { items: renderItems, reminders: renderReminders, ledger: renderLedger, settings: renderSettings };
+  views[state.tab]();
+  updateBadge();
+}
+
+function setHeader(title, actionsHtml = '') {
+  $('#title').textContent = title;
+  $('#top-actions').innerHTML = actionsHtml;
+}
+
+function updateBadge() {
+  const unread = reminders().filter((r) => r.unread).length;
+  const badge = $('#reminder-badge');
+  badge.hidden = unread === 0;
+  badge.textContent = unread > 99 ? '99+' : String(unread);
+  try {
+    if (unread > 0) navigator.setAppBadge?.(unread)?.catch?.(() => {});
+    else navigator.clearAppBadge?.()?.catch?.(() => {});
+  } catch { /* 不支持就忽略 */ }
+}
+
+/* ---------- 物品 ---------- */
+function renderItems() {
+  setHeader('物品', `<button class="icon-btn plus" data-action="new-item" aria-label="添加物品">＋</button>`);
+  const unread = reminders().filter((r) => r.unread).length;
+  const filters = [['all', '全部'], ['attention', '即将到期'], ['expired', '已过期'], ['none', '无到期日']];
+  $('#view').innerHTML = `
+    <input class="search" id="search" type="search" placeholder="搜索名称或备注" value="${esc(state.search)}">
+    ${unread > 0 ? `<button class="banner" data-action="tab" data-tab="reminders">⚠️ 有 ${unread} 条未读到期提醒<span class="arrow">›</span></button>` : ''}
+    <div class="chips">
+      ${filters.map(([k, l]) => `<button class="chip ${state.itemFilter === k ? 'active' : ''}" data-action="item-filter" data-filter="${k}">${l}</button>`).join('')}
+    </div>
+    <div id="item-list"></div>`;
+  renderItemList();
+}
+
+function renderItemList() {
+  const q = state.search.trim().toLowerCase();
+  const list = state.items
+    .filter((it) => {
+      const s = expiryStatus(it.expiry);
+      switch (state.itemFilter) {
+        case 'attention': return needsAttention(s);
+        case 'expired': return s.kind === 'expired';
+        case 'none': return s.kind === 'none';
+        default: return true;
+      }
+    })
+    .filter((it) => !q || it.name.toLowerCase().includes(q) || (it.note || '').toLowerCase().includes(q))
+    .sort((a, b) => (a.expiry || '9999') < (b.expiry || '9999') ? -1 : (a.expiry || '9999') > (b.expiry || '9999') ? 1 : a.name.localeCompare(b.name, 'zh'));
+
+  const box = $('#item-list');
+  if (list.length === 0) {
+    box.innerHTML = state.items.length === 0
+      ? `<div class="empty"><div class="big">📦</div><b>还没有物品</b>点右上角 ＋ 添加第一件</div>`
+      : `<div class="empty"><b>没有符合条件的物品</b></div>`;
+    return;
+  }
+  box.innerHTML = `<div class="list" style="margin-top:8px">${list.map(itemRowHtml).join('')}</div>
+    <p class="hint">共 ${list.length} 件</p>`;
+}
+
+function statusBadge(s) {
+  const text = {
+    none: '无到期日',
+    normal: `${s.days} 天后`,
+    soon: `${s.days} 天后到期`,
+    today: '今天到期',
+    expired: `过期 ${s.days} 天`,
+  }[s.kind];
+  return `<span class="badge ${s.kind}">${text}</span>`;
+}
+
+function itemRowHtml(it) {
+  const s = expiryStatus(it.expiry);
+  return `<button class="row" data-action="edit-item" data-id="${it.id}">
+    ${thumbHtml(it)}
+    <div class="row-main">
+      <div class="row-title">${esc(it.name)}</div>
+      <div class="row-sub">数量 ${it.quantity}${it.expiry ? ` · ${it.expiry}` : ''}${it.note ? ` · ${esc(it.note)}` : ''}</div>
+    </div>
+    ${statusBadge(s)}
+  </button>`;
+}
+
+/* ---------- 提醒汇总 ---------- */
+function renderReminders() {
+  const all = reminders();
+  const unread = all.filter((r) => r.unread);
+  const read = all.filter((r) => !r.unread);
+  setHeader('提醒', unread.length ? `<button class="icon-btn" data-action="read-all">全部已读</button>` : '');
+
+  if (all.length === 0) {
+    $('#view').innerHTML = `<div class="empty"><div class="big">🔔</div><b>暂无到期提醒</b>物品在到期前 1 个月会出现在这里</div>${reminderHelp()}`;
+    return;
+  }
+  $('#view').innerHTML = `
+    ${unread.length ? `<div class="section-title">未读 ${unread.length}</div><div class="list">${unread.map(reminderHtml).join('')}</div>` : ''}
+    ${read.length ? `<div class="section-title">已读 ${read.length}</div><div class="list">${read.map(reminderHtml).join('')}</div>` : ''}
+    ${reminderHelp()}`;
+}
+
+function reminderHelp() {
+  return `<p class="hint">· 到期前 1 个月开始提醒，之后在 3 周、2 周、1 周、3 天、1 天、当天和过期时各提醒一次。<br>
+  · 标为已读后，进入下一个节点会再次变成未读。<br>
+  · 删除提醒后该物品不再提醒；修改它的到期日会重新开始。删除提醒不会删除物品。</p>`;
+}
+
+function reminderHtml(r) {
+  const { item, status, stage, unread } = r;
+  const detail = status.kind === 'expired'
+    ? `已过期 ${status.days} 天（${fmtMD(item.expiry)}）`
+    : status.kind === 'today' ? `今天（${fmtMD(item.expiry)}）到期` : `还有 ${status.days} 天 · ${fmtMD(item.expiry)} 到期`;
+  return `<div class="rem">
+    <span class="rem-dot ${unread ? '' : 'read'}"></span>
+    <div style="flex:1;min-width:0">
+      <button class="rem-body" data-action="edit-item" data-id="${item.id}">
+        ${thumbHtml(item)}
+        <div class="row-main">
+          <div class="row-title">${esc(item.name)}${item.quantity !== 1 ? ` <span class="muted" style="font-weight:400">×${item.quantity}</span>` : ''}</div>
+          <div class="rem-stage ${status.kind}">${STAGE_LABELS[stage]}</div>
+          <div class="row-sub">${detail}</div>
+        </div>
+      </button>
+      <div class="rem-actions">
+        ${unread ? `<button class="small-btn primary" data-action="read-reminder" data-id="${item.id}">标为已读</button>` : ''}
+        <button class="small-btn danger" data-action="delete-reminder" data-id="${item.id}">删除提醒</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ---------- 记账 ---------- */
+function monthEntries() {
+  return state.entries.filter((e) => e.date.startsWith(state.month));
+}
+
+function renderLedger() {
+  setHeader('记账', `<button class="icon-btn plus" data-action="new-entry" aria-label="记一笔">＋</button>`);
+  const [y, m] = state.month.split('-').map(Number);
+  const isCurrent = state.month === todayStr().slice(0, 7);
+  const list = monthEntries();
+  const income = list.filter((e) => e.kind === 'income').reduce((s, e) => s + e.amount, 0);
+  const expense = list.filter((e) => e.kind === 'expense').reduce((s, e) => s + e.amount, 0);
+
+  let html = `
+    <div class="month-switch">
+      <button data-action="month" data-delta="-1" aria-label="上个月">‹</button>
+      <span class="label" data-action="month-now">${y}年${m}月</span>
+      <button data-action="month" data-delta="1" aria-label="下个月" ${isCurrent ? 'disabled' : ''}>›</button>
+    </div>
+    <div class="card summary">
+      <div class="muted" style="font-size:13px">本月结余</div>
+      <div class="balance">${fmtMoney(income - expense)}</div>
+      <div class="split">
+        <div><div class="muted" style="font-size:12px">收入</div><div class="num green">${fmtMoney(income)}</div></div>
+        <div><div class="muted" style="font-size:12px">支出</div><div class="num red">${fmtMoney(expense)}</div></div>
+      </div>
+    </div>`;
+
+  if (expense > 0) html += expenseChart(list, expense);
+
+  if (list.length === 0) {
+    html += `<div class="empty"><div class="big">🧾</div><b>本月还没有记录</b>点右上角 ＋ 记一笔</div>`;
+  } else {
+    const byDay = new Map();
+    for (const e of [...list].sort((a, b) => (b.date + b.createdAt).localeCompare(a.date + a.createdAt))) {
+      if (!byDay.has(e.date)) byDay.set(e.date, []);
+      byDay.get(e.date).push(e);
+    }
+    for (const [day, es] of byDay) {
+      const dIn = es.filter((e) => e.kind === 'income').reduce((s, e) => s + e.amount, 0);
+      const dOut = es.filter((e) => e.kind === 'expense').reduce((s, e) => s + e.amount, 0);
+      html += `<div class="section-title day-head">
+          <span>${fmtMD(day)} 周${WEEKDAYS[parseDay(day).getDay()]}</span>
+          <span>${dIn ? `收 ${fmtMoney(dIn)}　` : ''}${dOut ? `支 ${fmtMoney(dOut)}` : ''}</span>
+        </div>
+        <div class="list">${es.map(entryRowHtml).join('')}</div>`;
+    }
+  }
+  $('#view').innerHTML = html;
+}
+
+function expenseChart(list, total) {
+  const byCat = new Map();
+  for (const e of list) if (e.kind === 'expense') byCat.set(e.category, (byCat.get(e.category) || 0) + e.amount);
+  const cats = [...byCat].sort((a, b) => b[1] - a[1]);
+  let offset = 0;
+  const C = 2 * Math.PI * 15.9155; // ≈ 100
+  const segs = cats.map(([, v], i) => {
+    const len = (v / total) * C;
+    const gap = cats.length > 1 ? Math.min(0.8, len / 3) : 0;
+    const seg = `<circle r="15.9155" cx="18" cy="18" fill="none" stroke="${CHART_COLORS[i % CHART_COLORS.length]}" stroke-width="5"
+      stroke-dasharray="${Math.max(len - gap, 0.01)} ${C}" stroke-dashoffset="${-offset}"/>`;
+    offset += len;
+    return seg;
+  }).join('');
+  return `<div class="section-title">支出构成</div>
+    <div class="card chart-wrap">
+      <svg class="donut" viewBox="0 0 36 36" role="img" aria-label="支出分类占比">${segs}</svg>
+      <div class="legend">
+        ${cats.map(([name, v], i) => {
+          const p = (v / total) * 100;
+          const pct = p > 0 && p < 1 ? '<1%' : `${Math.round(p)}%`;
+          return `<div><i style="background:${CHART_COLORS[i % CHART_COLORS.length]}"></i>
+            <span class="name">${catIcon('expense', name)} ${esc(name)}</span>
+            <span class="pct">${pct}</span><span class="amt">${fmtMoney(v)}</span></div>`;
+        }).join('')}
+      </div>
+    </div>`;
+}
+
+function entryRowHtml(e) {
+  const sign = e.kind === 'income' ? '+' : '-';
+  return `<button class="row" data-action="edit-entry" data-id="${e.id}">
+    <span class="cat-icon ${e.kind}">${catIcon(e.kind, e.category)}</span>
+    <div class="row-main">
+      <div class="row-title" style="font-weight:500">${esc(e.category)}</div>
+      ${e.note ? `<div class="row-sub">${esc(e.note)}</div>` : ''}
+    </div>
+    <span class="amount ${e.kind === 'income' ? 'green' : ''}">${sign}${fmtMoney(e.amount)}</span>
+  </button>`;
+}
+
+/* ---------- 设置 ---------- */
+async function renderSettings() {
+  setHeader('设置');
+  const standalone = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+  let persisted = '未知';
+  try { persisted = (await navigator.storage?.persisted?.()) ? '是' : '否'; } catch { /* ignore */ }
+  if (state.tab !== 'settings') return;
+  $('#view').innerHTML = `
+    <div class="section-title">数据</div>
+    <div class="list">
+      <div class="kv"><span>物品</span><span>${state.items.length} 件</span></div>
+      <div class="kv"><span>记账</span><span>${state.entries.length} 笔</span></div>
+      <div class="kv"><span>已添加到主屏幕</span><span>${standalone ? '是' : '否'}</span></div>
+      <div class="kv"><span>持久化存储</span><span>${persisted}</span></div>
+    </div>
+    <p class="hint">所有数据只保存在这台手机的浏览器存储里，不会上传。建议每隔一段时间导出一次备份（存到「文件」或发给自己）。</p>
+
+    <div class="section-title">备份</div>
+    <div class="list">
+      <button class="setting-btn" data-action="export">导出备份（含照片）</button>
+      <label class="setting-btn" style="display:block">导入备份…<input type="file" id="import-file" accept="application/json,.json" hidden></label>
+    </div>
+
+    <div class="section-title">安装到主屏幕</div>
+    <div class="card">
+      <ol class="steps">
+        <li>用 <b>Safari</b> 打开本页面</li>
+        <li>点底部「分享」按钮 <span style="font-size:18px">⎋</span></li>
+        <li>选「添加到主屏幕」</li>
+        <li>以后从桌面图标打开</li>
+      </ol>
+    </div>
+    <p class="hint">注意：Safari 标签页和桌面图标的数据是分开存的。请先添加到主屏幕，再开始录入。</p>
+
+    <button class="danger-btn" data-action="wipe">清空所有数据</button>
+    <p class="hint" style="text-align:center">家管家 v1.0</p>`;
+}
+
+/* =========================================================
+ * 弹层表单
+ * ========================================================= */
+let sheetCleanup = null;
+function openSheet(html, onMount) {
+  closeSheet();
+  $('#sheet-root').innerHTML = `<div class="sheet-backdrop" data-action="close-sheet"></div><div class="sheet" role="dialog">${html}</div>`;
+  document.body.style.overflow = 'hidden';
+  sheetCleanup = onMount?.($('.sheet')) || null;
+}
+function closeSheet() {
+  sheetCleanup?.();
+  sheetCleanup = null;
+  $('#sheet-root').innerHTML = '';
+  document.body.style.overflow = '';
+}
+
+/* ---------- 物品表单 ---------- */
+function openItemForm(item) {
+  const isNew = !item;
+  const defaultExpiry = (() => { const d = new Date(); d.setMonth(d.getMonth() + 3); return formatDay(d); })();
+  let photo = item?.photo ?? null;
+  let tempUrl = null;
+
+  openSheet(`
+    <div class="sheet-head">
+      <button class="link" data-action="close-sheet">取消</button>
+      <h2>${isNew ? '添加物品' : '编辑物品'}</h2>
+      <button class="link" id="save-item">保存</button>
+    </div>
+    <div class="photo-box">
+      <div class="photo-preview" id="photo-preview"></div>
+      <div class="photo-actions">
+        <label>选择照片<input type="file" id="photo-input" accept="image/*" hidden></label>
+        <button id="photo-remove" class="remove">移除</button>
+      </div>
+    </div>
+    <div class="field-group">
+      <div class="field"><label for="f-name">名称</label><input type="text" id="f-name" placeholder="必填" maxlength="60" value="${esc(item?.name)}"></div>
+      <div class="field"><label>数量</label>
+        <div class="stepper">
+          <button type="button" data-step="-1">−</button>
+          <input type="text" inputmode="numeric" id="f-qty" value="${item?.quantity ?? 1}">
+          <button type="button" data-step="1">＋</button>
+        </div>
+      </div>
+    </div>
+    <div class="field-group">
+      <div class="field"><label>设置到期日</label>
+        <span class="switch"><input type="checkbox" id="f-has-expiry" ${isNew || item.expiry ? 'checked' : ''}><span></span></span>
+      </div>
+      <div class="field" id="expiry-row"><label for="f-expiry">到期日</label><input type="date" id="f-expiry" value="${item?.expiry || defaultExpiry}"></div>
+    </div>
+    <p class="hint" id="expiry-hint"></p>
+    <div class="field-group">
+      <div class="field"><textarea id="f-note" placeholder="备注：存放位置、规格等" maxlength="300">${esc(item?.note)}</textarea></div>
+    </div>
+    ${isNew ? '' : `<button class="danger-btn" id="delete-item">删除物品</button>`}
+  `, (root) => {
+    const nameEl = $('#f-name', root);
+    const qtyEl = $('#f-qty', root);
+    const hasExpEl = $('#f-has-expiry', root);
+    const expEl = $('#f-expiry', root);
+    const saveBtn = $('#save-item', root);
+
+    const drawPhoto = () => {
+      if (tempUrl) { URL.revokeObjectURL(tempUrl); tempUrl = null; }
+      if (photo) tempUrl = URL.createObjectURL(photo);
+      $('#photo-preview', root).innerHTML = tempUrl ? `<img src="${tempUrl}" alt="">` : '📷';
+      $('#photo-remove', root).hidden = !photo;
+    };
+    const sync = () => {
+      saveBtn.disabled = !nameEl.value.trim();
+      $('#expiry-row', root).hidden = !hasExpEl.checked;
+      let hint = '不设到期日则不会提醒';
+      if (hasExpEl.checked && expEl.value) {
+        const start = reminderStart(expEl.value);
+        hint = start <= todayStr()
+          ? '已进入到期前 1 个月，保存后会出现在「提醒」页'
+          : `将从 ${fmtFull(start)} 起出现在「提醒」页`;
+      }
+      $('#expiry-hint', root).textContent = hint;
+    };
+    drawPhoto();
+    sync();
+    nameEl.addEventListener('input', sync);
+    hasExpEl.addEventListener('change', sync);
+    expEl.addEventListener('change', sync);
+
+    root.querySelectorAll('[data-step]').forEach((b) => b.addEventListener('click', () => {
+      const v = Math.max(0, Math.min(9999, (parseInt(qtyEl.value, 10) || 0) + Number(b.dataset.step)));
+      qtyEl.value = v;
+    }));
+
+    $('#photo-input', root).addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try { photo = await compressImage(file); } catch (err) { toast(err.message); }
+      e.target.value = '';
+      drawPhoto();
+    });
+    $('#photo-remove', root).addEventListener('click', () => { photo = null; drawPhoto(); });
+
+    saveBtn.addEventListener('click', async () => {
+      const name = nameEl.value.trim();
+      if (!name) return;
+      const expiry = hasExpEl.checked && expEl.value ? expEl.value : null;
+      const now = new Date().toISOString();
+      const data = {
+        id: item?.id ?? uid(),
+        name,
+        quantity: Math.max(0, Math.min(9999, parseInt(qtyEl.value, 10) || 0)),
+        expiry,
+        note: $('#f-note', root).value.trim(),
+        photo,
+        createdAt: item?.createdAt ?? now,
+        updatedAt: now,
+      };
+      await dbPut('items', data);
+      const idx = state.items.findIndex((x) => x.id === data.id);
+      if (idx >= 0) state.items[idx] = data; else state.items.push(data);
+      closeSheet();
+      render();
+      toast(isNew ? '已添加' : '已保存');
+    });
+
+    $('#delete-item', root)?.addEventListener('click', async () => {
+      if (!confirm(`确定删除「${item.name}」？此操作不可撤销。`)) return;
+      await deleteItem(item.id);
+      closeSheet();
+      render();
+      toast('已删除');
+    });
+
+    return () => { if (tempUrl) URL.revokeObjectURL(tempUrl); };
+  });
+}
+
+async function deleteItem(id) {
+  await dbDel('items', id);
+  await dbDel('reminders', id);
+  state.items = state.items.filter((x) => x.id !== id);
+  state.reminderRecords.delete(id);
+  const cached = photoUrls.get(id);
+  if (cached) { URL.revokeObjectURL(cached.url); photoUrls.delete(id); }
+}
+
+/* ---------- 记账表单 ---------- */
+function openEntryForm(entry) {
+  const isNew = !entry;
+  let kind = entry?.kind ?? 'expense';
+  let category = entry?.category ?? CATEGORIES[kind][0][0];
+  const defaultDate = state.month === todayStr().slice(0, 7) ? todayStr() : `${state.month}-01`;
+
+  openSheet(`
+    <div class="sheet-head">
+      <button class="link" data-action="close-sheet">取消</button>
+      <h2>${isNew ? '记一笔' : '编辑记录'}</h2>
+      <button class="link" id="save-entry">保存</button>
+    </div>
+    <div class="segmented" id="kind-seg">
+      <button data-kind="expense">支出</button>
+      <button data-kind="income">收入</button>
+    </div>
+    <div class="field-group amount-input">
+      <span>¥</span>
+      <input type="text" inputmode="decimal" id="e-amount" placeholder="0.00" autocomplete="off" value="${entry ? centsToText(entry.amount) : ''}">
+    </div>
+    <p class="error" id="amount-error" hidden>请输入大于 0 的金额，最多两位小数</p>
+    <div class="field-label">分类</div>
+    <div class="field-group"><div class="cat-grid" id="cat-grid"></div></div>
+    <div class="field-group">
+      <div class="field"><label for="e-date">日期</label><input type="date" id="e-date" value="${entry?.date ?? defaultDate}"></div>
+      <div class="field"><label for="e-note">备注</label><input type="text" id="e-note" maxlength="100" placeholder="可选" value="${esc(entry?.note)}"></div>
+    </div>
+    ${isNew ? '' : `<button class="danger-btn" id="delete-entry">删除这笔记录</button>`}
+  `, (root) => {
+    const amountEl = $('#e-amount', root);
+    const saveBtn = $('#save-entry', root);
+
+    const drawKind = () => {
+      root.querySelectorAll('#kind-seg button').forEach((b) => b.classList.toggle('active', b.dataset.kind === kind));
+      if (!CATEGORIES[kind].some((c) => c[0] === category)) category = CATEGORIES[kind][0][0];
+      $('#cat-grid', root).innerHTML = CATEGORIES[kind].map(([n, icon]) =>
+        `<button type="button" data-cat="${n}" class="${n === category ? 'active' : ''}"><i>${icon}</i>${n}</button>`).join('');
+    };
+    const sync = () => {
+      const ok = parseAmount(amountEl.value) !== null;
+      saveBtn.disabled = !ok;
+      $('#amount-error', root).hidden = ok || amountEl.value.trim() === '';
+    };
+    drawKind();
+    sync();
+
+    $('#kind-seg', root).addEventListener('click', (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      kind = b.dataset.kind; drawKind();
+    });
+    $('#cat-grid', root).addEventListener('click', (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      category = b.dataset.cat; drawKind();
+    });
+    amountEl.addEventListener('input', sync);
+    if (isNew) setTimeout(() => amountEl.focus(), 300);
+
+    saveBtn.addEventListener('click', async () => {
+      const amount = parseAmount(amountEl.value);
+      const date = $('#e-date', root).value;
+      if (amount === null || !date) return;
+      const data = {
+        id: entry?.id ?? uid(),
+        kind, category, amount, date,
+        note: $('#e-note', root).value.trim(),
+        createdAt: entry?.createdAt ?? new Date().toISOString(),
+      };
+      await dbPut('entries', data);
+      const idx = state.entries.findIndex((x) => x.id === data.id);
+      if (idx >= 0) state.entries[idx] = data; else state.entries.push(data);
+      state.month = date.slice(0, 7);
+      closeSheet();
+      render();
+      toast(isNew ? '已记录' : '已保存');
+    });
+
+    $('#delete-entry', root)?.addEventListener('click', async () => {
+      if (!confirm('确定删除这笔记录？')) return;
+      await dbDel('entries', entry.id);
+      state.entries = state.entries.filter((x) => x.id !== entry.id);
+      closeSheet();
+      render();
+      toast('已删除');
+    });
+  });
+}
+
+/* =========================================================
+ * 提醒操作
+ * ========================================================= */
+async function setReminderRecord(item, patch) {
+  const prev = state.reminderRecords.get(item.id);
+  const base = prev && prev.expiry === item.expiry ? prev : { id: item.id, expiry: item.expiry, readStage: -1, deleted: false };
+  const rec = { ...base, ...patch };
+  state.reminderRecords.set(item.id, rec);
+  await dbPut('reminders', rec);
+  return prev;
+}
+async function restoreReminderRecord(id, prev) {
+  if (prev) { state.reminderRecords.set(id, prev); await dbPut('reminders', prev); }
+  else { state.reminderRecords.delete(id); await dbDel('reminders', id); }
+}
+
+/* =========================================================
+ * 备份
+ * ========================================================= */
+const blobToDataUrl = (blob) => new Promise((res, rej) => {
+  const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(blob);
+});
+
+async function exportBackup() {
+  const items = await Promise.all(state.items.map(async (it) => ({ ...it, photo: it.photo ? await blobToDataUrl(it.photo) : null })));
+  const payload = {
+    app: 'homekeeper', version: 1, exportedAt: new Date().toISOString(),
+    items, entries: state.entries, reminders: [...state.reminderRecords.values()],
+  };
+  const name = `家管家备份-${todayStr()}.json`;
+  const file = new File([JSON.stringify(payload)], name, { type: 'application/json' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+async function importBackup(file) {
+  let data;
+  try { data = JSON.parse(await file.text()); } catch { toast('文件不是有效的备份'); return; }
+  if (data?.app !== 'homekeeper' || !Array.isArray(data.items) || !Array.isArray(data.entries)) { toast('文件不是家管家的备份'); return; }
+  if (!confirm(`备份时间：${new Date(data.exportedAt).toLocaleString('zh-CN')}\n物品 ${data.items.length} 件，记账 ${data.entries.length} 笔。\n\n导入会覆盖当前所有数据，确定继续？`)) return;
+
+  const items = await Promise.all(data.items.map(async (it) => ({
+    ...it, photo: it.photo ? await (await fetch(it.photo)).blob() : null,
+  })));
+  for (const s of STORES) await dbClear(s);
+  for (const it of items) await dbPut('items', it);
+  for (const e of data.entries) await dbPut('entries', e);
+  for (const r of data.reminders || []) await dbPut('reminders', r);
+  await loadAll();
+  render();
+  toast('导入完成');
+}
+
+/* =========================================================
+ * Toast
+ * ========================================================= */
+let toastTimer;
+function toast(msg, undo) {
+  const el = $('#toast');
+  clearTimeout(toastTimer);
+  el.innerHTML = `<span>${esc(msg)}</span>${undo ? '<button id="toast-undo">撤销</button>' : ''}`;
+  el.hidden = false;
+  if (undo) $('#toast-undo').onclick = async () => { el.hidden = true; await undo(); render(); };
+  toastTimer = setTimeout(() => { el.hidden = true; }, undo ? 4000 : 1800);
+}
+
+/* =========================================================
+ * 事件
+ * ========================================================= */
+const actions = {
+  tab: (el) => { state.tab = el.dataset.tab; window.scrollTo(0, 0); render(); },
+  'item-filter': (el) => { state.itemFilter = el.dataset.filter; renderItems(); },
+  'new-item': () => openItemForm(null),
+  'edit-item': (el) => openItemForm(state.items.find((x) => x.id === el.dataset.id)),
+  'new-entry': () => openEntryForm(null),
+  'edit-entry': (el) => openEntryForm(state.entries.find((x) => x.id === el.dataset.id)),
+  'close-sheet': () => closeSheet(),
+  month: (el) => {
+    const [y, m] = state.month.split('-').map(Number);
+    const d = new Date(y, m - 1 + Number(el.dataset.delta), 1);
+    state.month = formatDay(d).slice(0, 7);
+    renderLedger();
+  },
+  'month-now': () => { state.month = todayStr().slice(0, 7); renderLedger(); },
+  'read-reminder': async (el) => {
+    const item = state.items.find((x) => x.id === el.dataset.id);
+    await setReminderRecord(item, { readStage: reminderStage(item.expiry), deleted: false });
+    render();
+  },
+  'read-all': async () => {
+    for (const r of reminders().filter((x) => x.unread)) {
+      await setReminderRecord(r.item, { readStage: r.stage, deleted: false });
+    }
+    render();
+    toast('已全部标为已读');
+  },
+  'delete-reminder': async (el) => {
+    const item = state.items.find((x) => x.id === el.dataset.id);
+    const prev = await setReminderRecord(item, { deleted: true });
+    render();
+    toast(`已删除「${item.name}」的提醒`, () => restoreReminderRecord(item.id, prev));
+  },
+  export: () => exportBackup().catch((e) => toast('导出失败：' + e.message)),
+  wipe: async () => {
+    if (!confirm('将删除所有物品、记账和提醒记录，且无法恢复。\n建议先导出备份。确定清空？')) return;
+    if (!confirm('再确认一次：真的清空所有数据？')) return;
+    for (const s of STORES) await dbClear(s);
+    await loadAll();
+    render();
+    toast('已清空');
+  },
+};
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el || el.disabled) return;
+  actions[el.dataset.action]?.(el, e);
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'search') { state.search = e.target.value; renderItemList(); }
+});
+document.addEventListener('change', (e) => {
+  if (e.target.id === 'import-file' && e.target.files?.[0]) {
+    importBackup(e.target.files[0]).catch((err) => toast('导入失败：' + err.message));
+    e.target.value = '';
+  }
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+
+// 跨天后回到 App 时刷新到期状态
+let lastDay = todayStr();
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && todayStr() !== lastDay) { lastDay = todayStr(); render(); }
+});
+
+/* =========================================================
+ * 启动
+ * ========================================================= */
+async function loadAll() {
+  const [items, entries, recs] = await Promise.all(STORES.map(dbAll));
+  state.items = items;
+  state.entries = entries;
+  state.reminderRecords = new Map(recs.map((r) => [r.id, r]));
+}
+
+(async () => {
+  try {
+    await loadAll();
+  } catch (e) {
+    $('#view').innerHTML = `<div class="empty"><b>无法打开本地数据库</b>${esc(e.message)}<br>请关闭「无痕浏览」后重试。</div>`;
+    return;
+  }
+  render();
+  try { await navigator.storage?.persist?.(); } catch { /* ignore */ }
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+})();
