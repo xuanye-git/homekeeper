@@ -118,7 +118,7 @@ function thumbHtml(item, cls = 'thumb') {
  * 状态
  * ========================================================= */
 const state = {
-  tab: 'items',
+  tab: 'chat',
   items: [],
   entries: [],
   reminderRecords: new Map(),
@@ -157,7 +157,8 @@ function groupValues(field) {
  * ========================================================= */
 function render() {
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === state.tab));
-  const views = { items: renderItems, reminders: renderReminders, ledger: renderLedger, settings: renderSettings };
+  const views = { chat: renderChat, items: renderItems, reminders: renderReminders, ledger: renderLedger, settings: renderSettings };
+  document.body.classList.toggle('on-chat', state.tab === 'chat');
   views[state.tab]();
   updateBadge();
 }
@@ -201,7 +202,6 @@ function renderItems() {
   }
 
   $('#view').innerHTML = `
-    ${chatHtml()}
     <input class="search" id="search" type="search" placeholder="搜索名称、类型、位置或备注" value="${esc(state.search)}">
     ${unread > 0 ? `<button class="banner" data-action="tab" data-tab="reminders">⚠️ 有 ${unread} 条未读到期提醒<span class="arrow">›</span></button>` : ''}
     <div class="segmented three view-switch">
@@ -212,7 +212,6 @@ function renderItems() {
       ${filters.map(([k, l]) => `<button class="chip ${state.itemFilter === k ? 'active' : ''}" data-action="item-filter" data-filter="${k}">${l}</button>`).join('')}
     </div>
     <div id="item-list"></div>`;
-  drawChat();
   renderItemList();
 }
 
@@ -305,27 +304,37 @@ function chatPush(role, html, actions = []) {
   drawChat();
 }
 
-function chatHtml() {
-  return `<section class="chat">
+function renderChat() {
+  setHeader('对话', state.chat.length ? `<button class="link-btn" data-action="chat-clear">清空</button>` : '');
+  $('#view').innerHTML = `
     <div class="chat-log" id="chat-log"></div>
     <form class="chat-bar" id="chat-form" autocomplete="off">
       <input id="chat-input" type="text" enterkeyhint="send" placeholder="说一句话登记（可用键盘 🎤）" value="${esc(state.chatDraft)}">
       <button type="submit" aria-label="发送">↑</button>
-    </form>
-  </section>`;
+    </form>`;
+  // 输入框固定在 tab 栏上方
+  document.documentElement.style.setProperty('--tabbar-h', `${$('#tabbar').offsetHeight}px`);
+  drawChat();
 }
 
 function drawChat() {
   const log = $('#chat-log');
   if (!log) return;
   if (!state.chat.length) {
-    log.innerHTML = `<div class="chat-tip"><span>试试这样说：</span>${CHAT_EXAMPLES.map((e) => `<button class="ex" data-action="chat-example">${esc(e)}</button>`).join('')}</div>`;
+    log.innerHTML = `<div class="chat-intro">
+      <div class="big">💬</div>
+      <b>说一句话就能登记</b>
+      <p>新增物品、减库存、记账都可以，识别后会让你确认，不会直接改数据。点输入框后可以用键盘上的 🎤 语音输入。</p>
+      <div class="chat-tip"><span>试试这样说：</span>${CHAT_EXAMPLES.map((e) => `<button class="ex" data-action="chat-example">${esc(e)}</button>`).join('')}</div>
+    </div>`;
     return;
   }
   log.innerHTML = state.chat.map((m) => `<div class="msg ${m.role}"><div class="bubble">${m.html}${m.actions.length ? `<div class="msg-acts">${m.actions.map((a, i) =>
     `<button class="${a.primary ? 'primary' : ''}${a.danger ? ' danger' : ''}" data-action="chat-act" data-key="${m.id}:${i}" ${m.done ? 'disabled' : ''}>${esc(a.label)}</button>`).join('')}</div>` : ''}</div></div>`).join('')
-    + `<button class="chat-clear" data-action="chat-clear">清空对话</button>`;
-  log.scrollTop = log.scrollHeight;
+  ;
+  const clearBtn = $('#top-actions');
+  if (clearBtn && state.tab === 'chat' && !clearBtn.innerHTML) clearBtn.innerHTML = `<button class="link-btn" data-action="chat-clear">清空</button>`;
+  if (state.tab === 'chat') requestAnimationFrame(() => window.scrollTo(0, document.body.scrollHeight));
 }
 
 function handleSentence(text) {
@@ -1069,7 +1078,7 @@ const actions = {
     input.value = state.chatDraft = el.textContent;
     input.focus();
   },
-  'chat-clear': () => { state.chat = []; chatActs.clear(); drawChat(); },
+  'chat-clear': () => { state.chat = []; chatActs.clear(); render(); },
   month: (el) => {
     const [y, m] = state.month.split('-').map(Number);
     const d = new Date(y, m - 1 + Number(el.dataset.delta), 1);
