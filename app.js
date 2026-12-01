@@ -139,7 +139,15 @@ const state = {
   month: todayStr().slice(0, 7), // YYYY-MM
 };
 
-const reminders = () => buildReminders(state.items, state.reminderRecords);
+// 提醒来源：物品 + 设了到期日的红包（红包包装成和物品一样的结构，复用同一套提醒规则和已读/删除记录）
+function reminderSources() {
+  const packets = state.entries
+    .filter((e) => e.kind === 'income' && e.category === '红包' && e.expiry)
+    .map((e) => ({ id: e.id, expiry: e.expiry, quantity: 1, name: `红包 ${fmtMoney(e.amount)}${e.note ? `（${e.note}）` : ''}`, redPacket: e }));
+  return [...state.items, ...packets];
+}
+const reminders = () => buildReminders(reminderSources(), state.reminderRecords);
+const findReminderSource = (id) => reminderSources().find((x) => x.id === id);
 
 function loadPref(key, fallback) { try { return localStorage.getItem(key) || fallback; } catch { return fallback; } }
 function savePref(key, value) { try { localStorage.setItem(key, value); } catch { /* 无痕模式等 */ } }
@@ -665,7 +673,7 @@ function renderReminders() {
   setHeader('提醒', unread.length ? `<button class="icon-btn" data-action="read-all">全部已读</button>` : '');
 
   if (all.length === 0) {
-    $('#view').innerHTML = `<div class="empty"><div class="big">🔔</div><b>暂无到期提醒</b>物品在到期前 1 个月会出现在这里</div>${reminderHelp()}`;
+    $('#view').innerHTML = `<div class="empty"><div class="big">🔔</div><b>暂无到期提醒</b>物品和红包在到期前 1 个月会出现在这里</div>${reminderHelp()}`;
     return;
   }
   $('#view').innerHTML = `
@@ -677,7 +685,8 @@ function renderReminders() {
 function reminderHelp() {
   return `<p class="hint">· 到期前 1 个月开始提醒，之后在 3 周、2 周、1 周、3 天、1 天、当天和过期时各提醒一次。<br>
   · 标为已读后，进入下一个节点会再次变成未读。<br>
-  · 删除提醒后该物品不再提醒；修改它的到期日会重新开始。删除提醒不会删除物品。</p>`;
+  · 删除提醒后该物品不再提醒；修改它的到期日会重新开始。删除提醒不会删除物品。<br>
+  · 红包：在「记账」里给红包设了到期日就会出现在这里；用掉后点「已用掉」就不再提醒，记账记录保留。</p>`;
 }
 
 function reminderHtml(r) {
@@ -688,8 +697,8 @@ function reminderHtml(r) {
   return `<div class="rem">
     <span class="rem-dot ${unread ? '' : 'read'}"></span>
     <div style="flex:1;min-width:0">
-      <button class="rem-body" data-action="edit-item" data-id="${item.id}">
-        ${thumbHtml(item)}
+      <button class="rem-body" data-action="${item.redPacket ? 'edit-entry' : 'edit-item'}" data-id="${item.id}">
+        ${item.redPacket ? '<div class="thumb">🧧</div>' : thumbHtml(item)}
         <div class="row-main">
           <div class="row-title">${esc(item.name)}${item.quantity !== 1 ? ` <span class="muted" style="font-weight:400">×${item.quantity}</span>` : ''}</div>
           <div class="rem-stage ${status.kind}">${STAGE_LABELS[stage]}</div>
@@ -698,7 +707,7 @@ function reminderHtml(r) {
       </button>
       <div class="rem-actions">
         ${unread ? `<button class="small-btn primary" data-action="read-reminder" data-id="${item.id}">标为已读</button>` : ''}
-        <button class="small-btn danger" data-action="delete-reminder" data-id="${item.id}">删除提醒</button>
+        <button class="small-btn danger" data-action="delete-reminder" data-id="${item.id}">${item.redPacket ? '已用掉，不再提醒' : '删除提醒'}</button>
       </div>
     </div>
   </div>`;
@@ -1103,7 +1112,7 @@ function openEntryForm(entry, opts = {}) {
       if (needDate) {
         hint.textContent = pre.expiryText ? `没听懂到期日「${pre.expiryText}」，请手动选择；没有期限就关掉开关` : '请选择到期日；没有期限就关掉开关';
       } else if (!hasExpEl.checked) {
-        hint.textContent = '有使用期限的红包可以设置到期日，记账列表里会标出还剩几天';
+        hint.textContent = '有使用期限的红包可以设置到期日，到期前 1 个月起会出现在「提醒」页';
       } else {
         const st = expiryStatus(expEl.value);
         hint.textContent = st.kind === 'expired' ? `已过期 ${st.days} 天` : st.kind === 'today' ? '今天到期' : `还有 ${st.days} 天到期`;
@@ -1150,7 +1159,9 @@ function openEntryForm(entry, opts = {}) {
     $('#delete-entry', root)?.addEventListener('click', async () => {
       if (!confirm('确定删除这笔记录？')) return;
       await dbDel('entries', entry.id);
+      await dbDel('reminders', entry.id); // 红包的提醒记录一起清掉
       state.entries = state.entries.filter((x) => x.id !== entry.id);
+      state.reminderRecords.delete(entry.id);
       closeSheet();
       render();
       toast('已删除');
@@ -1281,7 +1292,8 @@ const actions = {
   },
   'month-now': () => { state.month = todayStr().slice(0, 7); renderLedger(); },
   'read-reminder': async (el) => {
-    const item = state.items.find((x) => x.id === el.dataset.id);
+    const item = findReminderSource(el.dataset.id);
+    if (!item) return;
     await setReminderRecord(item, { readStage: reminderStage(item.expiry), deleted: false });
     render();
   },
@@ -1293,10 +1305,11 @@ const actions = {
     toast('已全部标为已读');
   },
   'delete-reminder': async (el) => {
-    const item = state.items.find((x) => x.id === el.dataset.id);
+    const item = findReminderSource(el.dataset.id);
+    if (!item) return;
     const prev = await setReminderRecord(item, { deleted: true });
     render();
-    toast(`已删除「${item.name}」的提醒`, () => restoreReminderRecord(item.id, prev));
+    toast(item.redPacket ? `「${item.name}」不再提醒` : `已删除「${item.name}」的提醒`, () => restoreReminderRecord(item.id, prev));
   },
   export: () => exportBackup().catch((e) => toast('导出失败：' + e.message)),
   wipe: async () => {
