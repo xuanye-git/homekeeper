@@ -149,6 +149,11 @@ function reminderSources() {
   return [...state.items, ...packets];
 }
 const reminders = () => buildReminders(reminderSources(), state.reminderRecords);
+// 红包的颜色和提醒页一致：到期前 3 天内才算「快到期」（橙色），更早的显示为正常（绿色）
+function redPacketStatus(expiry) {
+  const st = expiryStatus(expiry);
+  return st.kind === 'soon' && st.days > RED_PACKET_LEAD_DAYS ? { kind: 'normal', days: st.days } : st;
+}
 const findReminderSource = (id) => reminderSources().find((x) => x.id === id);
 
 function loadPref(key, fallback) { try { return localStorage.getItem(key) || fallback; } catch { return fallback; } }
@@ -803,7 +808,7 @@ function entryRowHtml(e) {
     <div class="row-main">
       <div class="row-title" style="font-weight:500">${esc(e.category)}</div>
       ${e.note ? `<div class="row-sub">${esc(e.note)}</div>` : ''}
-      ${e.expiry ? `<div class="row-sub rp-exp">🧧 ${fmtMD(e.expiry)} ${statusBadge(expiryStatus(e.expiry))}</div>` : ''}
+      ${e.expiry ? `<div class="row-sub rp-exp">🧧 ${fmtMD(e.expiry)} ${statusBadge(redPacketStatus(e.expiry))}</div>` : ''}
     </div>
     <span class="amount ${e.kind === 'income' ? 'green' : ''}">${sign}${fmtMoney(e.amount)}</span>
   </button>`;
