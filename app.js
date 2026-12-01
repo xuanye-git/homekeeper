@@ -54,7 +54,7 @@ const CATEGORIES = {
     ['餐饮', '🍜'], ['交通', '🚗'], ['购物', '🛍️'], ['日用', '🧻'], ['住房', '🏠'],
     ['娱乐', '🎮'], ['医疗', '💊'], ['教育', '📚'], ['通讯', '📱'], ['其他', '📦'],
   ],
-  income: [['工资', '💰'], ['奖金', '🎁'], ['理财', '📈'], ['兼职', '💼'], ['其他', '📦']],
+  income: [['工资', '💰'], ['奖金', '🎁'], ['红包', '🧧'], ['理财', '📈'], ['兼职', '💼'], ['其他', '📦']],
 };
 const CHART_COLORS = ['#2e9e61', '#3b82f6', '#f59e0b', '#ef4444', '#8b5cf6', '#14b8a6', '#ec4899', '#84cc16', '#f97316', '#64748b'];
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'];
@@ -537,14 +537,24 @@ async function removeItemWithUndo(id) {
 /* ---- 记账 ---- */
 function chatMoney(r) {
   const kindLabel = r.intent === 'income' ? '收入' : '支出';
-  const rows = [['类型', kindLabel], ['金额', fmtMoney(r.amount)], ['分类', r.category], ['日期', fmtFull(r.date)]];
+  const isRP = r.intent === 'income' && r.category === '红包';
+  const rows = [['类型', kindLabel], r.amount ? ['金额', fmtMoney(r.amount)] : ['金额', '没说，请在下面填写', 'warn'], ['分类', r.category], ['日期', fmtFull(r.date)]];
+  if (isRP) {
+    if (r.expiry) rows.push(['到期', `${fmtFull(r.expiry)}（${r.expiryText}）`]);
+    else if (r.expiryText) rows.push(['到期', '没听懂', 'warn']);
+    else rows.push(['到期', '没说，有期限的话在下面设置', 'muted']);
+  }
   if (r.note) rows.push(['备注', r.note]);
+  const warns = isRP && r.expiryText && !r.expiry ? [`没听懂到期日「${r.expiryText}」，请在下面手动选择`] : [];
   openEntryForm(null, {
-    prefill: { kind: r.intent, amount: r.amount, category: r.category, date: r.date, note: r.note },
-    recognized: recogHtml(rows),
-    onSaved: (e) => chatPush('bot', `✅ 已记账：${e.kind === 'income' ? '收入' : '支出'} ${fmtMoney(e.amount)} · ${esc(e.category)}${e.note ? ` · ${esc(e.note)}` : ''}`),
+    prefill: {
+      kind: r.intent, amount: r.amount, category: r.category, date: r.date, note: r.note,
+      ...(isRP && r.expiryText ? { hasExpiry: true, expiry: r.expiry || '', expiryText: r.expiryText } : {}),
+    },
+    recognized: recogHtml(rows, warns),
+    onSaved: (e) => chatPush('bot', `✅ 已记账：${e.kind === 'income' ? '收入' : '支出'} ${fmtMoney(e.amount)} · ${esc(e.category)}${e.expiry ? ` · ${fmtMD(e.expiry)}到期` : ''}${e.note ? ` · ${esc(e.note)}` : ''}`),
   });
-  chatPush('bot', `已打开记账表单：${kindLabel} ${fmtMoney(r.amount)} · ${esc(r.category)}，核对后点「保存」。`);
+  chatPush('bot', `已打开记账表单：${kindLabel}${r.amount ? ` ${fmtMoney(r.amount)}` : ''} · ${esc(r.category)}${r.expiry ? ` · ${fmtMD(r.expiry)}到期` : ''}，核对后点「保存」。`);
 }
 
 /* ---------- 备忘录 ---------- */
@@ -781,6 +791,7 @@ function entryRowHtml(e) {
     <div class="row-main">
       <div class="row-title" style="font-weight:500">${esc(e.category)}</div>
       ${e.note ? `<div class="row-sub">${esc(e.note)}</div>` : ''}
+      ${e.expiry ? `<div class="row-sub rp-exp">🧧 ${fmtMD(e.expiry)} ${statusBadge(expiryStatus(e.expiry))}</div>` : ''}
     </div>
     <span class="amount ${e.kind === 'income' ? 'green' : ''}">${sign}${fmtMoney(e.amount)}</span>
   </button>`;
@@ -1028,6 +1039,9 @@ function openEntryForm(entry, opts = {}) {
   let category = entry?.category ?? pre.category ?? CATEGORIES[kind][0][0];
   const defaultDate = pre.date ?? (state.month === todayStr().slice(0, 7) ? todayStr() : `${state.month}-01`);
   const amountText = entry ? centsToText(entry.amount) : pre.amount ? centsToText(pre.amount) : '';
+  // 红包可设到期日
+  const hasExpiry0 = entry ? !!entry.expiry : (pre.hasExpiry ?? !!pre.expiry);
+  const expiry0 = entry?.expiry ?? pre.expiry ?? '';
 
   openSheet(`
     <div class="sheet-head">
@@ -1047,6 +1061,15 @@ function openEntryForm(entry, opts = {}) {
     <p class="error" id="amount-error" hidden>请输入大于 0 的金额，最多两位小数</p>
     <div class="field-label">分类</div>
     <div class="field-group"><div class="cat-grid" id="cat-grid"></div></div>
+    <div id="rp-expiry" hidden>
+      <div class="field-group">
+        <div class="field"><label>设置到期日</label>
+          <span class="switch"><input type="checkbox" id="e-has-expiry" ${hasExpiry0 ? 'checked' : ''}><span></span></span>
+        </div>
+        <div class="field" id="e-expiry-row"><label for="e-expiry">到期日</label><input type="date" id="e-expiry" value="${expiry0}"></div>
+      </div>
+      <p class="hint" id="e-expiry-hint"></p>
+    </div>
     <div class="field-group">
       <div class="field"><label for="e-date">日期</label><input type="date" id="e-date" value="${entry?.date ?? defaultDate}"></div>
       <div class="field"><label for="e-note">备注</label><input type="text" id="e-note" maxlength="100" placeholder="可选" value="${esc(entry?.note ?? pre.note)}"></div>
@@ -1061,14 +1084,35 @@ function openEntryForm(entry, opts = {}) {
       if (!CATEGORIES[kind].some((c) => c[0] === category)) category = CATEGORIES[kind][0][0];
       $('#cat-grid', root).innerHTML = CATEGORIES[kind].map(([n, icon]) =>
         `<button type="button" data-cat="${n}" class="${n === category ? 'active' : ''}"><i>${icon}</i>${n}</button>`).join('');
+      $('#rp-expiry', root).hidden = !isRedPacket();
+      sync();
     };
+    const isRedPacket = () => kind === 'income' && category === '红包';
+    const hasExpEl = $('#e-has-expiry', root);
+    const expEl = $('#e-expiry', root);
+    const pickedExpiry = () => (isRedPacket() && hasExpEl.checked && expEl.value ? expEl.value : null);
     const sync = () => {
       const ok = parseAmount(amountEl.value) !== null;
-      saveBtn.disabled = !ok;
+      const needDate = isRedPacket() && hasExpEl.checked && !expEl.value;
+      saveBtn.disabled = !ok || needDate;
       $('#amount-error', root).hidden = ok || amountEl.value.trim() === '';
+      $('#e-expiry-row', root).hidden = !hasExpEl.checked;
+      $('#e-expiry-row', root).classList.toggle('warn', needDate);
+      const hint = $('#e-expiry-hint', root);
+      hint.classList.toggle('warn-text', needDate);
+      if (needDate) {
+        hint.textContent = pre.expiryText ? `没听懂到期日「${pre.expiryText}」，请手动选择；没有期限就关掉开关` : '请选择到期日；没有期限就关掉开关';
+      } else if (!hasExpEl.checked) {
+        hint.textContent = '有使用期限的红包可以设置到期日，记账列表里会标出还剩几天';
+      } else {
+        const st = expiryStatus(expEl.value);
+        hint.textContent = st.kind === 'expired' ? `已过期 ${st.days} 天` : st.kind === 'today' ? '今天到期' : `还有 ${st.days} 天到期`;
+      }
     };
+    hasExpEl.addEventListener('change', sync);
+    expEl.addEventListener('change', sync);
+    expEl.addEventListener('input', sync);
     drawKind();
-    sync();
 
     $('#kind-seg', root).addEventListener('click', (e) => {
       const b = e.target.closest('button'); if (!b) return;
@@ -1085,10 +1129,12 @@ function openEntryForm(entry, opts = {}) {
       const amount = parseAmount(amountEl.value);
       const date = $('#e-date', root).value;
       if (amount === null || !date) return;
+      const expiry = pickedExpiry();
       const data = {
         id: entry?.id ?? uid(),
         kind, category, amount, date,
         note: $('#e-note', root).value.trim(),
+        ...(expiry ? { expiry } : {}),
         createdAt: entry?.createdAt ?? new Date().toISOString(),
       };
       await dbPut('entries', data);

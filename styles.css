@@ -250,8 +250,8 @@ main { padding: 4px 16px 24px; max-width: 720px; margin: 0 auto; }
 .amount-input { display: flex; align-items: center; gap: 6px; padding: 14px; }
 .amount-input span { font-size: 28px; color: var(--text-2); font-weight: 600; }
 .amount-input input { flex: 1; min-width: 0; border: 0; background: none; outline: none; font-size: 36px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.cat-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px 4px; padding: 14px 8px; }
-.cat-grid button { border: 0; background: none; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 12px; color: var(--text-2); }
+.cat-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px 4px; padding: 14px 8px; }
+.cat-grid button { border: 0; background: none; padding: 0; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 12px; color: var(--text-2); }
 .cat-grid button i { font-style: normal; width: 44px; height: 44px; border-radius: 22px; display: grid; place-items: center; background: var(--fill); font-size: 22px; }
 .cat-grid button.active { color: var(--text); font-weight: 600; }
 .cat-grid button.active i { background: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
@@ -353,3 +353,7 @@ body.on-chat .toast { bottom: calc(var(--tabbar-h, 60px) + 64px); }
 .msg.me { flex-direction: column; align-items: flex-end; }
 .to-memo { border: 0; background: none; color: var(--text-2); font-size: 12px; padding: 3px 2px 0; }
 .to-memo:disabled { color: var(--accent); opacity: 1; }
+.row-sub.rp-exp { display: flex; align-items: center; gap: 6px; }
+.row-sub.rp-exp .badge { font-size: 11px; padding: 1px 6px; }
+#rp-expiry .field-group { margin-top: 12px; }
+#e-expiry-row.warn input[type=date] { color: var(--orange); }

@@ -141,8 +141,9 @@ const EXPENSE_CATS = [
   ['购物', /衣服|裤|鞋|包|化妆|护肤|淘宝|京东|网购|数码|电器|家具/],
 ];
 const INCOME_CATS = [
+  ['红包', /红包/],
   ['工资', /工资|薪水|薪资/],
-  ['奖金', /奖金|年终奖|红包|绩效|提成/],
+  ['奖金', /奖金|年终奖|绩效|提成/],
   ['理财', /利息|分红|理财|基金|股票|收益/],
   ['兼职', /兼职|外快|副业|稿费/],
 ];
@@ -184,9 +185,39 @@ export function parseSentence(input, now = new Date()) {
   const incomeKw = /工资|薪水|奖金|年终奖|收入|赚了|进账|红包|报销|利息|分红|兼职|稿费|退款/;
   const incomeAmt = incomeKw.test(text) && text.match(new RegExp(`(\\d+(?:\\.\\d+)?|[零〇一二两三四五六七八九十百千万]+)(?:块钱|块|元)?`));
   if (money || (incomeKw.test(text) && incomeAmt && /\d/.test(text))) {
-    const isIncome = incomeKw.test(text) && !/花|付|支出|消费|交了|充/.test(text);
+    const giveRedPacket = /发了?红包|包了?红包|给.{0,8}红包|随礼|份子钱/.test(text);
+    const isIncome = incomeKw.test(text) && !giveRedPacket && !/花|付|支出|消费|交了|充/.test(text);
+    // 红包常有使用期限：「收到红包200，月底到期」
+    let expiry = null;
+    let expiryText = '';
+    if (isIncome && /红包/.test(text)) {
+      const kw = text.match(/到期|过期|有效期|截止|截至|内用完|内使用/);
+      if (kw) {
+        const k0 = kw.index;
+        const k1 = kw.index + kw[0].length;
+        const dist = (d) => (d.start >= k1 ? d.start - k1 : d.end <= k0 ? k0 - d.end : 0);
+        const near = findDates(text, today).filter((d) => dist(d) <= 6 && !/^(今天|今日)$/.test(d.text)).sort((a, b) => dist(a) - dist(b))[0];
+        let s0 = k0;
+        let s1 = k1;
+        if (near) {
+          expiry = near.date;
+          expiryText = near.text;
+          s0 = Math.min(k0, near.start);
+          s1 = Math.max(k1, near.end);
+        } else {
+          // 没听懂日期：关键词所在的整个分句都当作原话
+          const before = text.slice(0, k0).search(new RegExp(`[${PUNCT}][^${PUNCT}]*$`));
+          s0 = before >= 0 ? before + 1 : 0;
+          const after = text.slice(k1).search(new RegExp(`[${PUNCT}]`));
+          s1 = after >= 0 ? k1 + after : text.length;
+          expiryText = text.slice(s0, s1);
+        }
+        text = `${text.slice(0, s0)}，${text.slice(s1)}`;
+      }
+    }
     let yuan;
     let span;
+    if (money && text.indexOf(money[0]) >= 0) money.index = text.indexOf(money[0]); // 去掉到期日后金额位置可能变了
     if (money) {
       const main = cnToNumber(money[1] ?? money[3]);
       const jiao = money[2] ?? money[4];
@@ -195,22 +226,30 @@ export function parseSentence(input, now = new Date()) {
     } else {
       const all = [...text.matchAll(/\d+(?:\.\d+)?/g)];
       const best = all.sort((a, b) => b[0].length - a[0].length)[0];
-      yuan = Number(best[0]);
-      span = best;
+      // 数字都在到期日里（「收到红包，12月10号到期」）就算没说金额，不按记账处理
+      yuan = best ? Number(best[0]) : NaN;
+      span = best || Object.assign([''], { index: 0 });
     }
     const amount = Math.round(yuan * 100);
     let date = formatDay(today);
     if (/前天/.test(text)) date = formatDay(addDays(today, -2));
     else if (/昨天|昨晚|昨日/.test(text)) date = formatDay(addDays(today, -1));
     const rest = (text.slice(0, span.index) + ' ' + text.slice(span.index + span[0].length));
-    const note = clean(rest.replace(/买了?|花了?|付了?|支出|消费|收到|收入|进账/g, ' ').replace(/\s+/g, ''))
+    const cat = isIncome ? pickCat(INCOME_CATS, text) : giveRedPacket ? '其他' : pickCat(EXPENSE_CATS, text);
+    const note = clean(rest.replace(/买了?|花了?|付了?|支出|消费|收到|收入|进账/g, ' ')
+      .replace(cat === '红包' ? /红包/g : /$^/, '') // 分类已经是红包，备注里不再重复
+      .replace(/\s+/g, '')
+      .replace(new RegExp(`[${PUNCT}]{2,}`, 'g'), '，'))
       .replace(new RegExp(`^(${NUM})(${UNITS})`), '');
-    if (amount > 0 && Number.isFinite(amount)) {
+    const hasAmount = amount > 0 && Number.isFinite(amount);
+    if (hasAmount || (isIncome && /红包/.test(text))) {
       return {
         intent: isIncome ? 'income' : 'expense',
-        raw, amount, date,
-        category: isIncome ? pickCat(INCOME_CATS, text) : pickCat(EXPENSE_CATS, text),
+        raw, amount: hasAmount ? amount : null, date,
+        category: cat,
         note: note.slice(0, 100),
+        expiry,
+        expiryText,
       };
     }
   }
