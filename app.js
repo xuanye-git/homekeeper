@@ -139,11 +139,13 @@ const state = {
   month: todayStr().slice(0, 7), // YYYY-MM
 };
 
-// 提醒来源：物品 + 设了到期日的红包（红包包装成和物品一样的结构，复用同一套提醒规则和已读/删除记录）
+// 提醒来源：物品（到期前 1 个月开始）+ 设了到期日的红包（到期前 3 天开始）
+// 红包包装成和物品一样的结构，复用同一套提醒节点和已读/删除记录
+const RED_PACKET_LEAD_DAYS = 3;
 function reminderSources() {
   const packets = state.entries
     .filter((e) => e.kind === 'income' && e.category === '红包' && e.expiry)
-    .map((e) => ({ id: e.id, expiry: e.expiry, quantity: 1, name: `红包 ${fmtMoney(e.amount)}${e.note ? `（${e.note}）` : ''}`, redPacket: e }));
+    .map((e) => ({ id: e.id, expiry: e.expiry, leadDays: RED_PACKET_LEAD_DAYS, quantity: 1, name: `红包 ${fmtMoney(e.amount)}${e.note ? `（${e.note}）` : ''}`, redPacket: e }));
   return [...state.items, ...packets];
 }
 const reminders = () => buildReminders(reminderSources(), state.reminderRecords);
@@ -673,7 +675,7 @@ function renderReminders() {
   setHeader('提醒', unread.length ? `<button class="icon-btn" data-action="read-all">全部已读</button>` : '');
 
   if (all.length === 0) {
-    $('#view').innerHTML = `<div class="empty"><div class="big">🔔</div><b>暂无到期提醒</b>物品和红包在到期前 1 个月会出现在这里</div>${reminderHelp()}`;
+    $('#view').innerHTML = `<div class="empty"><div class="big">🔔</div><b>暂无到期提醒</b>物品在到期前 1 个月、红包在到期前 3 天会出现在这里</div>${reminderHelp()}`;
     return;
   }
   $('#view').innerHTML = `
@@ -683,10 +685,11 @@ function renderReminders() {
 }
 
 function reminderHelp() {
-  return `<p class="hint">· 到期前 1 个月开始提醒，之后在 3 周、2 周、1 周、3 天、1 天、当天和过期时各提醒一次。<br>
+  return `<p class="hint">· 物品到期前 1 个月开始提醒，之后在 3 周、2 周、1 周、3 天、1 天、当天和过期时各提醒一次。<br>
+  · 红包到期前 3 天开始提醒，之后在 1 天、当天和过期时各提醒一次。<br>
   · 标为已读后，进入下一个节点会再次变成未读。<br>
   · 删除提醒后该物品不再提醒；修改它的到期日会重新开始。删除提醒不会删除物品。<br>
-  · 红包：在「记账」里给红包设了到期日就会出现在这里；用掉后点「已用掉」就不再提醒，记账记录保留。</p>`;
+  · 红包：在「记账」里给红包设了到期日才会提醒；用掉后点「已用掉」就不再提醒，记账记录保留。</p>`;
 }
 
 function reminderHtml(r) {
@@ -1112,7 +1115,7 @@ function openEntryForm(entry, opts = {}) {
       if (needDate) {
         hint.textContent = pre.expiryText ? `没听懂到期日「${pre.expiryText}」，请手动选择；没有期限就关掉开关` : '请选择到期日；没有期限就关掉开关';
       } else if (!hasExpEl.checked) {
-        hint.textContent = '有使用期限的红包可以设置到期日，到期前 1 个月起会出现在「提醒」页';
+        hint.textContent = '有使用期限的红包可以设置到期日，到期前 3 天起会出现在「提醒」页';
       } else {
         const st = expiryStatus(expEl.value);
         hint.textContent = st.kind === 'expired' ? `已过期 ${st.days} 天` : st.kind === 'today' ? '今天到期' : `还有 ${st.days} 天到期`;

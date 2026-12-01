@@ -85,7 +85,8 @@ export function reminderStage(expiryStr, now = new Date()) {
 
 /**
  * 计算提醒汇总。
- * @param items   [{id, expiry, ...}]
+ * @param items   [{id, expiry, leadDays?, ...}]；leadDays 不填 = 到期前 LEAD_MONTHS 个月开始，
+ *                填了 = 到期前 leadDays 天开始（之后的节点不变，如红包 3 天：3 天、1 天、当天、过期）
  * @param records Map<itemId, {id, expiry, readStage, deleted}>
  */
 export function buildReminders(items, records, now = new Date()) {
@@ -94,6 +95,8 @@ export function buildReminders(items, records, now = new Date()) {
     if (!item.expiry) continue;
     const stage = reminderStage(item.expiry, now);
     if (stage < 0) continue;
+    const status = expiryStatus(item.expiry, now);
+    if (item.leadDays != null && status.kind !== 'expired' && status.kind !== 'today' && status.days > item.leadDays) continue;
     let rec = records.get(item.id);
     // 到期日改过 → 旧的已读/删除状态作废
     if (rec && rec.expiry !== item.expiry) rec = null;
@@ -101,7 +104,7 @@ export function buildReminders(items, records, now = new Date()) {
     list.push({
       item,
       stage,
-      status: expiryStatus(item.expiry, now),
+      status,
       unread: !(rec && rec.readStage >= stage),
     });
   }
