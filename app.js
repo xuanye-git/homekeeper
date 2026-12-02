@@ -303,7 +303,7 @@ function itemRowHtml(it) {
     <div class="row-main">
       <div class="row-title">${esc(it.name)}</div>
       ${it.category || it.location ? `<div class="row-tags">${it.category ? `<span class="tag">${esc(it.category)}</span>` : ''}${it.location ? `<span class="tag loc">📍${esc(it.location)}</span>` : ''}</div>` : ''}
-      <div class="row-sub">数量 ${it.quantity}${it.expiry ? ` · ${it.expiry}` : ''}${it.note ? ` · ${esc(it.note)}` : ''}</div>
+      <div class="row-sub wrap">数量 ${it.quantity}${it.expiry ? ` · ${it.expiry}` : ''}${it.note ? ` · ${esc(it.note)}` : ''}</div>
     </div>
     ${statusBadge(s)}
   </button>`;
@@ -336,8 +336,6 @@ function renderChat() {
       <input id="chat-input" type="text" enterkeyhint="send" placeholder="说一句话：登记、记账、备忘" value="${esc(state.chatDraft)}">
       <button type="submit" aria-label="发送">↑</button>
     </form>`;
-  // 输入框固定在 tab 栏上方
-  document.documentElement.style.setProperty('--tabbar-h', `${$('#tabbar').offsetHeight}px`);
   drawChat();
 }
 
@@ -807,7 +805,7 @@ function entryRowHtml(e) {
     <span class="cat-icon ${e.kind}">${catIcon(e.kind, e.category)}</span>
     <div class="row-main">
       <div class="row-title" style="font-weight:500">${esc(e.category)}</div>
-      ${e.note ? `<div class="row-sub">${esc(e.note)}</div>` : ''}
+      ${e.note ? `<div class="row-sub wrap">${esc(e.note)}</div>` : ''}
       ${e.expiry ? `<div class="row-sub rp-exp">🧧 ${fmtMD(e.expiry)} ${statusBadge(redPacketStatus(e.expiry))}</div>` : ''}
     </div>
     <span class="amount ${e.kind === 'income' ? 'green' : ''}">${sign}${fmtMoney(e.amount)}</span>
@@ -1089,7 +1087,7 @@ function openEntryForm(entry, opts = {}) {
     </div>
     <div class="field-group">
       <div class="field"><label for="e-date">日期</label><input type="date" id="e-date" value="${entry?.date ?? defaultDate}"></div>
-      <div class="field"><label for="e-note">备注</label><input type="text" id="e-note" maxlength="100" placeholder="可选" value="${esc(entry?.note ?? pre.note)}"></div>
+      <div class="field"><label for="e-note">备注</label><textarea id="e-note" class="note-input" rows="2" maxlength="100" placeholder="可选">${esc(entry?.note ?? pre.note)}</textarea></div>
     </div>
     ${isNew ? '' : `<button class="danger-btn" id="delete-entry">删除这笔记录</button>`}
   `, (root) => {
@@ -1378,6 +1376,12 @@ async function loadAll() {
     $('#view').innerHTML = `<div class="empty"><b>无法打开本地数据库</b>${esc(e.message)}<br>请关闭「无痕浏览」后重试。</div>`;
     return;
   }
+  // 对话输入框固定在 tab 栏上方。iOS 主屏幕 App 刚启动时底部安全区可能还没生效，
+  // tab 栏之后会变高，所以持续监听而不是只量一次
+  const syncTabbarH = () => document.documentElement.style.setProperty('--tabbar-h', `${$('#tabbar').offsetHeight}px`);
+  syncTabbarH();
+  if ('ResizeObserver' in window) new ResizeObserver(syncTabbarH).observe($('#tabbar'), { box: 'border-box' });
+  window.addEventListener('resize', syncTabbarH);
   render();
   try { await navigator.storage?.persist?.(); } catch { /* ignore */ }
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {

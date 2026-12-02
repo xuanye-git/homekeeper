@@ -37,6 +37,7 @@ html, body { margin: 0; background: var(--bg); color: var(--text); }
 body {
   font: 16px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
   min-height: 100vh;
+  min-height: 100dvh;
   padding-bottom: calc(64px + env(safe-area-inset-bottom));
   -webkit-user-select: none;
   user-select: none;
@@ -197,7 +198,9 @@ main { padding: 4px 16px 24px; max-width: 720px; margin: 0 auto; }
 }
 .sheet {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 51;
-  max-height: calc(100vh - env(safe-area-inset-top) - 24px); overflow-y: auto; -webkit-overflow-scrolling: touch;
+  max-height: calc(100vh - env(safe-area-inset-top) - 24px);
+  max-height: calc(100dvh - env(safe-area-inset-top) - 24px);
+  overflow-y: auto; -webkit-overflow-scrolling: touch;
   background: var(--bg); border-radius: 16px 16px 0 0;
   padding: 0 16px calc(24px + env(safe-area-inset-bottom));
   animation: up 0.25s ease;
@@ -308,7 +311,7 @@ main { padding: 4px 16px 24px; max-width: 720px; margin: 0 auto; }
 .msg-acts button.danger { color: var(--red); }
 .msg-acts button:disabled { opacity: 0.4; }
 .chat-bar {
-  position: fixed; left: 0; right: 0; bottom: var(--tabbar-h, 60px); z-index: 15;
+  position: fixed; left: 0; right: 0; bottom: var(--tabbar-h, calc(58px + env(safe-area-inset-bottom))); z-index: 15;
   display: flex; gap: 8px; align-items: center;
   padding: 8px max(16px, calc((100vw - 720px) / 2 + 16px));
   background: var(--bg); border-top: 0.5px solid var(--sep);
@@ -335,7 +338,7 @@ main { padding: 4px 16px 24px; max-width: 720px; margin: 0 auto; }
 .field.warn input[type=date] { color: var(--orange, #e08600); }
 .chat-tip .ex { background: var(--card); }
 .link-btn { border: 0; background: none; color: var(--accent); font-size: 16px; padding: 4px 0; }
-body.on-chat .toast { bottom: calc(var(--tabbar-h, 60px) + 64px); }
+body.on-chat .toast { bottom: calc(var(--tabbar-h, calc(58px + env(safe-area-inset-bottom))) + 64px); }
 
 /* ---------- 备忘录 ---------- */
 .memo-list { display: grid; gap: 10px; margin-top: 12px; }
@@ -353,6 +356,8 @@ body.on-chat .toast { bottom: calc(var(--tabbar-h, 60px) + 64px); }
 .msg.me { flex-direction: column; align-items: flex-end; }
 .to-memo { border: 0; background: none; color: var(--text-2); font-size: 12px; padding: 3px 2px 0; }
 .to-memo:disabled { color: var(--accent); opacity: 1; }
+.row-sub.wrap { white-space: pre-wrap; word-break: break-word; }
+.field textarea.note-input { min-height: 44px; }
 .row-sub.rp-exp { display: flex; align-items: center; gap: 6px; }
 .row-sub.rp-exp .badge { font-size: 11px; padding: 1px 6px; }
 #rp-expiry .field-group { margin-top: 12px; }
