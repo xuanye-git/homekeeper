@@ -88,11 +88,12 @@ export function reminderStage(expiryStr, now = new Date()) {
  * @param items   [{id, expiry, leadDays?, ...}]；leadDays 不填 = 到期前 LEAD_MONTHS 个月开始，
  *                填了 = 到期前 leadDays 天开始（之后的节点不变，如红包 3 天：3 天、1 天、当天、过期）
  * @param records Map<itemId, {id, expiry, readStage, deleted}>
+ * 标记了「用掉了」（usedAt 有值）的不再提醒
  */
 export function buildReminders(items, records, now = new Date()) {
   const list = [];
   for (const item of items) {
-    if (!item.expiry) continue;
+    if (!item.expiry || item.usedAt) continue;
     const stage = reminderStage(item.expiry, now);
     if (stage < 0) continue;
     const status = expiryStatus(item.expiry, now);

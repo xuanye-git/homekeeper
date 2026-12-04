@@ -362,3 +362,19 @@ body.on-chat .toast { bottom: calc(var(--tabbar-h, calc(58px + env(safe-area-ins
 .row-sub.rp-exp .badge { font-size: 11px; padding: 1px 6px; }
 #rp-expiry .field-group { margin-top: 12px; }
 #e-expiry-row.warn input[type=date] { color: var(--orange); }
+
+/* ---------- 用掉了：置灰 + 盖章（类似二手平台「已卖掉」） ---------- */
+.stamp-wrap { position: relative; flex: none; display: block; }
+.used-stamp {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%) rotate(-18deg);
+  padding: 1px 4px; border: 1.5px solid var(--gray); border-radius: 4px;
+  color: var(--gray); background: rgba(255, 255, 255, 0.82); font-size: 11px; font-weight: 700;
+  white-space: nowrap; letter-spacing: 1px; pointer-events: none;
+}
+@media (prefers-color-scheme: dark) { .used-stamp { background: rgba(0, 0, 0, 0.6); } }
+.row.used .thumb, .row.used .cat-icon { filter: grayscale(1); opacity: 0.45; }
+.row.used .row-main, .row.used .amount { opacity: 0.45; }
+.row.used .amount.green { color: var(--text-2); }
+.badge.used { color: var(--gray); background: rgba(142, 142, 147, 0.15); }
+.used-btn { width: 100%; border: 0; background: var(--card); color: var(--accent); border-radius: var(--radius); padding: 13px; margin-top: 24px; font-size: 16px; }
+.used-btn + .danger-btn { margin-top: 12px; }

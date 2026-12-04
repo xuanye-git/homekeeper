@@ -35,5 +35,11 @@ check('红包已过期', shown(rp('2026-11-20')), '已过期');
 check('红包已读后不再是未读', buildReminders([rp('2026-12-04')], new Map([['r', { id: 'r', expiry: '2026-12-04', readStage: 4, deleted: false }]]), now)[0].unread, false);
 check('红包已用掉不再提醒', buildReminders([rp('2026-12-04')], new Map([['r', { id: 'r', expiry: '2026-12-04', readStage: -1, deleted: true }]]), now).length, 0);
 
+// 用掉了：物品和红包都不再提醒，恢复后照常提醒
+check('物品用掉了不再提醒', shown({ id: 'a', expiry: '2026-12-04', usedAt: '2026-12-01T02:00:00.000Z' }), '不提醒');
+check('红包用掉了不再提醒', shown({ ...rp('2026-12-04'), usedAt: '2026-12-01T02:00:00.000Z' }), '不提醒');
+check('已过期的物品用掉了也不提醒', shown({ id: 'a', expiry: '2026-11-28', usedAt: '2026-12-01T02:00:00.000Z' }), '不提醒');
+check('取消用掉后恢复提醒', shown({ id: 'a', expiry: '2026-12-04' }), '3 天内到期');
+
 console.log(fail ? `失败 ${fail}` : '提醒规则全部通过');
 process.exit(fail ? 1 : 0);

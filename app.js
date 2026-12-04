@@ -145,7 +145,7 @@ const RED_PACKET_LEAD_DAYS = 3;
 function reminderSources() {
   const packets = state.entries
     .filter((e) => e.kind === 'income' && e.category === '红包' && e.expiry)
-    .map((e) => ({ id: e.id, expiry: e.expiry, leadDays: RED_PACKET_LEAD_DAYS, quantity: 1, name: `红包 ${fmtMoney(e.amount)}${e.note ? `（${e.note}）` : ''}`, redPacket: e }));
+    .map((e) => ({ id: e.id, expiry: e.expiry, leadDays: RED_PACKET_LEAD_DAYS, quantity: 1, usedAt: e.usedAt, name: `红包 ${fmtMoney(e.amount)}${e.note ? `（${e.note}）` : ''}`, redPacket: e }));
   return [...state.items, ...packets];
 }
 const reminders = () => buildReminders(reminderSources(), state.reminderRecords);
@@ -155,6 +155,37 @@ function redPacketStatus(expiry) {
   return st.kind === 'soon' && st.days > RED_PACKET_LEAD_DAYS ? { kind: 'normal', days: st.days } : st;
 }
 const findReminderSource = (id) => reminderSources().find((x) => x.id === id);
+
+/* ---------- 用掉了 ----------
+ * 有到期日的物品、有到期日的收入（红包）可以标「用掉了」：记录 usedAt，不再提醒，
+ * 列表里置灰、盖「用掉了」章，排到最后；记账金额照常统计。可以恢复。 */
+const isUsed = (x) => !!x?.usedAt;
+const canMarkUsed = (store, x) => !!x?.expiry && (store === 'items' || x.kind === 'income');
+const activeItems = () => state.items.filter((it) => !isUsed(it));
+const usedStamp = '<span class="used-stamp">用掉了</span>';
+const usedBtnHtml = (store, x, cls = 'small-btn') => canMarkUsed(store, x) || isUsed(x)
+  ? `<button class="${cls}" data-action="mark-used" data-store="${store}" data-id="${x.id}" data-used="${isUsed(x) ? 0 : 1}">${isUsed(x) ? '恢复为没用掉' : '用掉了'}</button>`
+  : '';
+
+async function putUsed(store, id, usedAt) {
+  const list = store === 'items' ? state.items : state.entries;
+  const idx = list.findIndex((x) => x.id === id);
+  if (idx < 0) return null;
+  const { usedAt: prev, ...rest } = list[idx];
+  const data = usedAt ? { ...rest, usedAt } : rest;
+  await dbPut(store, data);
+  list[idx] = data;
+  return { data, prev };
+}
+
+async function markUsed(store, id, used) {
+  const r = await putUsed(store, id, used ? new Date().toISOString() : null);
+  if (!r) return;
+  closeSheet();
+  render();
+  const name = store === 'items' ? `「${r.data.name}」` : `${r.data.category} ${fmtMoney(r.data.amount)} `;
+  toast(used ? `${name}已用掉，不再提醒` : `${name}已恢复`, () => putUsed(store, id, r.prev || null));
+}
 
 function loadPref(key, fallback) { try { return localStorage.getItem(key) || fallback; } catch { return fallback; } }
 function savePref(key, value) { try { localStorage.setItem(key, value); } catch { /* 无痕模式等 */ } }
@@ -206,7 +237,7 @@ function updateBadge() {
 function renderItems() {
   setHeader('物品', `<button class="icon-btn plus" data-action="new-item" aria-label="添加物品">＋</button>`);
   const unread = reminders().filter((r) => r.unread).length;
-  const filters = [['all', '全部'], ['attention', '即将到期'], ['expired', '已过期'], ['none', '无到期日']];
+  const filters = [['all', '全部'], ['attention', '即将到期'], ['expired', '已过期'], ['none', '无到期日'], ['used', '已用掉']];
   const views = [['none', '全部'], ['category', '按类型'], ['location', '按位置']];
 
   let groupChips = '';
@@ -246,6 +277,8 @@ function renderItemList() {
   const list = state.items
     .filter((it) => {
       const s = expiryStatus(it.expiry);
+      if (state.itemFilter === 'used') return isUsed(it);
+      if (state.itemFilter !== 'all' && isUsed(it)) return false;
       switch (state.itemFilter) {
         case 'attention': return needsAttention(s);
         case 'expired': return s.kind === 'expired';
@@ -255,7 +288,7 @@ function renderItemList() {
     })
     .filter((it) => !field || state.groupValue === null || fieldOf(it, field) === state.groupValue)
     .filter((it) => !q || [it.name, it.note, it.category, it.location].some((v) => (v || '').toLowerCase().includes(q)))
-    .sort(byExpiryThenName);
+    .sort((a, b) => isUsed(a) - isUsed(b) || byExpiryThenName(a, b)); // 用掉的排最后
 
   const box = $('#item-list');
   if (list.length === 0) {
@@ -298,14 +331,15 @@ function statusBadge(s) {
 
 function itemRowHtml(it) {
   const s = expiryStatus(it.expiry);
-  return `<button class="row" data-action="edit-item" data-id="${it.id}">
-    ${thumbHtml(it)}
+  const used = isUsed(it);
+  return `<button class="row${used ? ' used' : ''}" data-action="edit-item" data-id="${it.id}">
+    <span class="stamp-wrap">${thumbHtml(it)}${used ? usedStamp : ''}</span>
     <div class="row-main">
       <div class="row-title">${esc(it.name)}</div>
       ${it.category || it.location ? `<div class="row-tags">${it.category ? `<span class="tag">${esc(it.category)}</span>` : ''}${it.location ? `<span class="tag loc">📍${esc(it.location)}</span>` : ''}</div>` : ''}
       <div class="row-sub wrap">数量 ${it.quantity}${it.expiry ? ` · ${it.expiry}` : ''}${it.note ? ` · ${esc(it.note)}` : ''}</div>
     </div>
-    ${statusBadge(s)}
+    ${used ? '<span class="badge used">已用掉</span>' : statusBadge(s)}
   </button>`;
 }
 
@@ -426,7 +460,7 @@ function addedMsg(it) {
 
 /* ---- 新增 ---- */
 function chatAdd(r) {
-  const matches = matchItems(r.name, state.items).slice(0, 3);
+  const matches = matchItems(r.name, activeItems()).slice(0, 3);
   if (!matches.length) { openAddFromSentence(r); return; }
   const n = r.qty ?? 1;
   const differs = !!r.expiry && matches.every((m) => m.expiry !== r.expiry);
@@ -463,13 +497,13 @@ function openAddFromSentence(r, base) {
 /* ---- 减少库存 ---- */
 function chatConsume(r) {
   if (!r.name) {
-    const cands = guessByVerb(r.verb, state.items).sort(byExpiryThenName).slice(0, 6);
+    const cands = guessByVerb(r.verb, activeItems()).sort(byExpiryThenName).slice(0, 6);
     if (!cands.length) { chatPush('bot', '物品里还没有可以减的东西。'); return; }
     chatPush('bot', `要减哪件？<span class="muted">下次可以直接说「${esc(r.verb)}一瓶牛奶」</span>`,
       [...cands.map((it) => ({ label: `${itemLabel(it)}（剩 ${it.quantity}）`, run: () => consumeItem(it.id, r) })), cancelAct()]);
     return;
   }
-  const matches = matchItems(r.name, state.items);
+  const matches = matchItems(r.name, activeItems());
   if (!matches.length) {
     chatPush('bot', `物品里没找到「${esc(r.name)}」。`, [
       { label: '按新增登记', primary: true, run: () => openAddFromSentence({ ...r, intent: 'add', expiryMentioned: false }) },
@@ -691,8 +725,9 @@ function reminderHelp() {
   return `<p class="hint">· 物品到期前 1 个月开始提醒，之后在 3 周、2 周、1 周、3 天、1 天、当天和过期时各提醒一次。<br>
   · 红包到期前 3 天开始提醒，之后在 1 天、当天和过期时各提醒一次。<br>
   · 标为已读后，进入下一个节点会再次变成未读。<br>
+  · 点「用掉了」后不再提醒，物品和记账里置灰显示，可在编辑页恢复。<br>
   · 删除提醒后该物品不再提醒；修改它的到期日会重新开始。删除提醒不会删除物品。<br>
-  · 红包：在「记账」里给红包设了到期日才会提醒；用掉后点「已用掉」就不再提醒，记账记录保留。</p>`;
+  · 红包：在「记账」里给红包设了到期日才会提醒。</p>`;
 }
 
 function reminderHtml(r) {
@@ -713,7 +748,8 @@ function reminderHtml(r) {
       </button>
       <div class="rem-actions">
         ${unread ? `<button class="small-btn primary" data-action="read-reminder" data-id="${item.id}">标为已读</button>` : ''}
-        <button class="small-btn danger" data-action="delete-reminder" data-id="${item.id}">${item.redPacket ? '已用掉，不再提醒' : '删除提醒'}</button>
+        ${item.redPacket ? usedBtnHtml('entries', item.redPacket) : `${usedBtnHtml('items', item)}
+        <button class="small-btn danger" data-action="delete-reminder" data-id="${item.id}">删除提醒</button>`}
       </div>
     </div>
   </div>`;
@@ -801,12 +837,13 @@ function expenseChart(list, total) {
 
 function entryRowHtml(e) {
   const sign = e.kind === 'income' ? '+' : '-';
-  return `<button class="row" data-action="edit-entry" data-id="${e.id}">
-    <span class="cat-icon ${e.kind}">${catIcon(e.kind, e.category)}</span>
+  const used = isUsed(e);
+  return `<button class="row${used ? ' used' : ''}" data-action="edit-entry" data-id="${e.id}">
+    <span class="stamp-wrap"><span class="cat-icon ${e.kind}">${catIcon(e.kind, e.category)}</span>${used ? usedStamp : ''}</span>
     <div class="row-main">
       <div class="row-title" style="font-weight:500">${esc(e.category)}</div>
       ${e.note ? `<div class="row-sub wrap">${esc(e.note)}</div>` : ''}
-      ${e.expiry ? `<div class="row-sub rp-exp">🧧 ${fmtMD(e.expiry)} ${statusBadge(redPacketStatus(e.expiry))}</div>` : ''}
+      ${e.expiry ? `<div class="row-sub rp-exp">🧧 ${fmtMD(e.expiry)} ${used ? '<span class="badge used">已用掉</span>' : statusBadge(redPacketStatus(e.expiry))}</div>` : ''}
     </div>
     <span class="amount ${e.kind === 'income' ? 'green' : ''}">${sign}${fmtMoney(e.amount)}</span>
   </button>`;
@@ -926,6 +963,7 @@ function openItemForm(item, opts = {}) {
     <div class="field-group">
       <div class="field"><textarea id="f-note" placeholder="备注：规格、购买渠道等" maxlength="300">${esc(v.note)}</textarea></div>
     </div>
+    ${isNew ? '' : usedBtnHtml('items', item, 'used-btn')}
     ${isNew ? '' : `<button class="danger-btn" id="delete-item">删除物品</button>`}
   `, (root) => {
     const nameEl = $('#f-name', root);
@@ -1013,6 +1051,7 @@ function openItemForm(item, opts = {}) {
         location: $('#f-location', root).value.trim(),
         note: $('#f-note', root).value.trim(),
         photo,
+        ...(expiry && item?.usedAt ? { usedAt: item.usedAt } : {}), // 去掉到期日就不算用掉了
         createdAt: item?.createdAt ?? now,
         updatedAt: now,
       };
@@ -1089,6 +1128,7 @@ function openEntryForm(entry, opts = {}) {
       <div class="field"><label for="e-date">日期</label><input type="date" id="e-date" value="${entry?.date ?? defaultDate}"></div>
       <div class="field"><label for="e-note">备注</label><textarea id="e-note" class="note-input" rows="2" maxlength="100" placeholder="可选">${esc(entry?.note ?? pre.note)}</textarea></div>
     </div>
+    ${isNew ? '' : usedBtnHtml('entries', entry, 'used-btn')}
     ${isNew ? '' : `<button class="danger-btn" id="delete-entry">删除这笔记录</button>`}
   `, (root) => {
     const amountEl = $('#e-amount', root);
@@ -1150,6 +1190,7 @@ function openEntryForm(entry, opts = {}) {
         kind, category, amount, date,
         note: $('#e-note', root).value.trim(),
         ...(expiry ? { expiry } : {}),
+        ...(expiry && entry?.usedAt ? { usedAt: entry.usedAt } : {}),
         createdAt: entry?.createdAt ?? new Date().toISOString(),
       };
       await dbPut('entries', data);
@@ -1317,6 +1358,7 @@ const actions = {
     render();
     toast(item.redPacket ? `「${item.name}」不再提醒` : `已删除「${item.name}」的提醒`, () => restoreReminderRecord(item.id, prev));
   },
+  'mark-used': (el) => markUsed(el.dataset.store, el.dataset.id, el.dataset.used === '1'),
   export: () => exportBackup().catch((e) => toast('导出失败：' + e.message)),
   wipe: async () => {
     if (!confirm('将删除所有物品、记账、备忘和提醒记录，且无法恢复。\n建议先导出备份。确定清空？')) return;
